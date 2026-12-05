@@ -1,0 +1,1597 @@
+diff --git a/dsh-pet/assets/config.jsonc b/dsh-pet/assets/config.jsonc
+--- a/dsh-pet/assets/config.jsonc
++++ b/dsh-pet/assets/config.jsonc
+@@ -7,7 +7,7 @@
+ //     写了就取代所属条目顶层那一份，留空则跟随条目（设置页有输入框）
+ //   · 全局默认（本文件是默认值；用户在 main-config.jsonc 里写一次就对**所有宠物**生效，
+ //     含 pet/<名>-config.json 定义的种类；种类文件自己写了则覆盖自己那份）：
+-//     physics / font / confineToScreen / whisperImageEnabled / chatImageEnabled / chatAnimationEnabled /
++//     physics / font / color / confineToScreen / whisperImageEnabled / chatImageEnabled / chatAnimationEnabled /
+ //     chatMemoryRounds / whisperModel / chatModel / eventsRefreshSec
+ //   · 条目级（每个条目一份：main 一份、每个种类各一份；种类文件顶层可覆盖）：
+ //     whisperPrompt / memes / workStatusTexts / animations / animationWeights
+@@ -227,6 +227,21 @@
+     "family": "candy",
+     "size": 21,
+     "followPet": true
++  },
++  // ===================== 宠物颜色（全局默认，所有宠物共用；种类文件 pet/<名>-config.json 顶层可覆盖） =====================
++  // 只给**头发 / 耳朵 / 尾巴**换色：宿主按「蓝毛特征」生成掩膜（B−R 阈值），只在该区域应用滤镜；
++  // 皮肤、眼睛、深色女仆装与白色围裙都不在掩膜内，保持原色。不改素材文件。
++  //   hue：色相旋转角度，0–360（CSS hue-rotate(deg)）；0 = 不转（默认原色）。
++  //   saturation：饱和度百分比，0–200（CSS saturate(%)）；100 = 不变（默认），0 = 头发完全灰度。
++  //   brightness：亮度百分比，20–200（CSS brightness(%)）；100 = 不变（默认），越小越暗。
++  // 三项全为默认值时**不启用滤镜**，画面与原始素材完全一致。
++  // 整段替换（与 physics / font 同）：写了就三个子键必须写全，缺子键/越界即整段非法 → 告警并取默认。
++  // 全局默认：用户层 main-config.jsonc 写一次对**所有宠物**生效（含种类）；
++  // 种类文件 pet/<名>-config.json 顶层写了则用自己那份。
++  "color": {
++    "hue": 0,
++    "saturation": 100,
++    "brightness": 100
+   },
+   // ===================== 默认宠物列表（多开） =====================
+   // pets 数组定义默认宠物；「设置页 → 添加宠物」的默认模板取 pets[0]（main）。
+diff --git a/dsh-pet/runtime/electron-helper/index.html b/dsh-pet/runtime/electron-helper/index.html
+--- a/dsh-pet/runtime/electron-helper/index.html
++++ b/dsh-pet/runtime/electron-helper/index.html
+@@ -329,12 +329,37 @@
+   </head>
+   <body>
+     <!-- alpha 修正滤镜：见 video.pet-video 的 filter 注释 -->
++    <!-- 颜色滤镜：按蓝毛掩膜只给头发/耳朵/尾巴换色（掩膜公式与参数见 src/shared/color.ts）。
++         这里写恒等参数（hueRotate 0、saturate 1、三个 feFunc slope 1），默认颜色时画面与原始素材一致；
++         renderer 的 init.js 在彩色配置下按 id 找到三个节点改参数，并给两路 video 设内联 filter。 -->
+     <svg width="0" height="0" aria-hidden="true">
+       <defs>
+         <filter id="dsh-pet-alpha-fix">
+           <feComponentTransfer>
+             <feFuncA type="linear" slope="1" intercept="-0.0039215686" />
+           </feComponentTransfer>
++        </filter>
++        <filter id="dsh-pet-color" color-interpolation-filters="sRGB" x="-10%" y="-10%" width="120%" height="120%">
++          <feComponentTransfer in="SourceGraphic" result="fixed">
++            <feFuncA type="linear" slope="1" intercept="-0.0039215686" />
++          </feComponentTransfer>
++          <feColorMatrix id="dsh-pet-color-hue" in="fixed" type="hueRotate" values="0" result="hue" />
++          <feColorMatrix id="dsh-pet-color-sat" in="hue" type="saturate" values="1" result="tint" />
++          <feComponentTransfer id="dsh-pet-color-bright" in="tint" result="tintBright">
++            <feFuncR type="linear" slope="1" />
++            <feFuncG type="linear" slope="1" />
++            <feFuncB type="linear" slope="1" />
++          </feComponentTransfer>
++          <feColorMatrix in="fixed" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  -1 0 1 0 -0.22" result="maskRaw" />
++          <feComponentTransfer in="maskRaw" result="mask">
++            <feFuncA type="linear" slope="10" intercept="0" />
++          </feComponentTransfer>
++          <feComponentTransfer in="mask" result="maskInv">
++            <feFuncA type="linear" slope="-1" intercept="1" />
++          </feComponentTransfer>
++          <feComposite in="fixed" in2="maskInv" operator="in" result="base" />
++          <feComposite in="tintBright" in2="mask" operator="in" result="colored" />
++          <feComposite in="base" in2="colored" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" />
+         </filter>
+       </defs>
+     </svg>
+diff --git a/dsh-pet/runtime/electron-helper/sprite/init.js b/dsh-pet/runtime/electron-helper/sprite/init.js
+--- a/dsh-pet/runtime/electron-helper/sprite/init.js
++++ b/dsh-pet/runtime/electron-helper/sprite/init.js
+@@ -149,6 +149,21 @@
+     this.videoA.className = 'pet-video is-front';
+     this.videoB = document.createElement('video');
+     this.videoB.className = 'pet-video';
++    // 颜色滤镜（配置 color）：只给头发/耳朵/尾巴换色，靠 index.html 里的 dsh-pet-color 掩膜滤镜。
++    // 内联 filter 会整个覆盖样式表里的 alpha 修正，所以颜色滤镜内部已自带 alpha 修正；
++    // 空串 = 默认颜色（恒等变换），不设内联样式，保留样式表里的原 filter 不动。
++    const colorFilter = S.petVideoFilterOf(this.pet.color);
++    if (colorFilter) {
++      const params = S.colorFilterParams(this.pet.color);
++      const hueEl = document.getElementById('dsh-pet-color-hue');
++      if (hueEl) hueEl.setAttribute('values', params.hueRotate);
++      const satEl = document.getElementById('dsh-pet-color-sat');
++      if (satEl) satEl.setAttribute('values', params.saturate);
++      const brightEl = document.getElementById('dsh-pet-color-bright');
++      if (brightEl) for (const fn of brightEl.children) fn.setAttribute('slope', params.brightness);
++      this.videoA.style.filter = colorFilter;
++      this.videoB.style.filter = colorFilter;
++    }
+     for (const v of [this.videoA, this.videoB]) {
+       v.muted = true;
+       v.playsInline = true;
+diff --git a/dsh-pet/src/client/pet/card/runtime.ts b/dsh-pet/src/client/pet/card/runtime.ts
+--- a/dsh-pet/src/client/pet/card/runtime.ts
++++ b/dsh-pet/src/client/pet/card/runtime.ts
+@@ -5,6 +5,7 @@
+  * 必须在渲染期填池：迟绑槽里的驱动实例只在本次渲染内赋值，别处不得写入。
+  * @module dsh-pet/src/client/pet/card/runtime
+  */
++import { petVideoFilterOf } from '../../../shared/color.ts';
+ import { pick } from '../../../shared/pickers.ts';
+ import { postAction } from '../../../shared/state.ts';
+ import { ROUTE_PATH } from '../../../shared/constants.ts';
+@@ -13,6 +14,7 @@
+ import { makeBalanceBubble, makeWhisperBubble } from '../../bubble.ts';
+ import { makeTodoBubble } from '../../todo-bubble.ts';
+ import { petBridge } from '../../settings.ts';
++import { ensureColorFilter } from '../color-filter.ts';
+ import { playClickSound } from '../click-sound.ts';
+ import { createMenuActions, type MenuActions } from '../menu-actions.ts';
+ import { derivePetMetrics, petRootStyle, petStageStyle } from '../motion/geometry.ts';
+@@ -105,6 +107,9 @@
+     // 字号按本宠物尺寸算好注入 root，气泡与悬浮提示读它。
+     const fontPx = resolveFontPx(cfg.font, size);
+     const petAnims = cfg.animations;
++
++    // 颜色滤镜：只换头发 / 耳朵 / 尾巴（掩膜在 shared/color 里），先确保定义存在再交给视图。
++    ensureColorFilter(cfg.color);
+ 
+     // 配置变化即时跟随，容器重新合并或设置页保存后触发。
+     useEffect(() => {
+@@ -329,6 +334,8 @@
+       tipRef,
+       videoARef,
+       videoBRef,
++      // 颜色滤镜：默认颜色为空串（不动样式表）；改过颜色时引用 shared/color 的颜色滤镜。
++      videoFilter: petVideoFilterOf(cfg.color),
+     };
+   };
+ }
+diff --git a/dsh-pet/src/client/pet/card/view.ts b/dsh-pet/src/client/pet/card/view.ts
+--- a/dsh-pet/src/client/pet/card/view.ts
++++ b/dsh-pet/src/client/pet/card/view.ts
+@@ -22,6 +22,8 @@
+   videoARef: ReactNS.MutableRefObject<HTMLVideoElement | null>;
+   /** 后台视频。 */
+   videoBRef: ReactNS.MutableRefObject<HTMLVideoElement | null>;
++  /** 宠物视频的完整 CSS filter；空串 = 不改样式表里的 alpha 修正滤镜（用户没改过颜色）。 */
++  videoFilter: string;
+   /** 悬浮提示：位置由 placeTip 直接写 style。 */
+   tipRef: ReactNS.MutableRefObject<HTMLDivElement | null>;
+   /** 角落定位，写进 data-corner 由 CSS 取值。 */
+@@ -101,8 +103,17 @@
+           className: 'dsh-pet-stage',
+           style: props.stageStyle,
+           children: [
+-            h('video', Object.assign({}, VIDEO_PROPS, { ref: props.videoARef, className: 'dsh-pet-video is-front' })),
+-            h('video', Object.assign({}, VIDEO_PROPS, { ref: props.videoBRef, className: 'dsh-pet-video' })),
++            // 颜色滤镜只在内联样式里给：空串表示不覆盖，视频保持样式表里的 alpha 修正。
++            h('video', Object.assign({}, VIDEO_PROPS, {
++              ref: props.videoARef,
++              className: 'dsh-pet-video is-front',
++              ...(props.videoFilter === '' ? {} : { style: { filter: props.videoFilter } }),
++            })),
++            h('video', Object.assign({}, VIDEO_PROPS, {
++              ref: props.videoBRef,
++              className: 'dsh-pet-video',
++              ...(props.videoFilter === '' ? {} : { style: { filter: props.videoFilter } }),
++            })),
+             h('div', {
+               className: 'dsh-pet-hit',
+               style: PET_HIT_STYLE,
+diff --git a/dsh-pet/src/client/pet/color-filter.ts b/dsh-pet/src/client/pet/color-filter.ts
+new file mode 100644
+--- /dev/null
++++ b/dsh-pet/src/client/pet/color-filter.ts
+@@ -0,0 +1,95 @@
++/**
++ * 颜色滤镜的 DOM 侧：把 `shared/color` 生成的 SVG 滤镜注入当前文档，并按配置更新参数。
++ *
++ * 页面里只保留一个容器 `<svg data-dsh-pet-color-filter>`：
++ *   - 主滤镜 `dsh-pet-color`：跟随宠物配置（共享色）实时更新；
++ *   - 预设滤镜 `dsh-pet-color-preset-<n>`：设置页色板缩略图用，参数固定、只建一次。
++ * 必须始终成立：滤镜定义与使用它的元素在同一文档里；重复调用不会产生第二份定义。
++ *
++ * @module dsh-pet/src/client/pet/color-filter
++ */
++import { COLOR_FILTER_ID, colorFilterContent, colorFilterParams } from '../../shared/color.ts';
++import type { ColorConfig } from '../../shared/types.ts';
++
++/** 容器标记属性：按它找已注入的 SVG。 */
++const CONTAINER_ATTR = 'data-dsh-pet-color-filter';
++
++/** 预设滤镜 id 前缀。 */
++const PRESET_ID_PREFIX = COLOR_FILTER_ID + '-preset-';
++
++/** 已创建的预设滤镜 id 集合（同一文档内去重）。 */
++const createdPresets = new Set<string>();
++
++/** 找容器；没有就建一个（绝对定位、不参与宿主排版）。 */
++function ensureContainer(): SVGSVGElement {
++  const existing = document.querySelector('svg[' + CONTAINER_ATTR + ']');
++  if (existing instanceof SVGSVGElement) return existing;
++  const NS = 'http://www.w3.org/2000/svg';
++  const svg = document.createElementNS(NS, 'svg');
++  svg.setAttribute(CONTAINER_ATTR, '');
++  svg.setAttribute('width', '0');
++  svg.setAttribute('height', '0');
++  svg.setAttribute('aria-hidden', 'true');
++  svg.style.position = 'absolute';
++  const defs = document.createElementNS(NS, 'defs');
++  svg.appendChild(defs);
++  document.body.appendChild(svg);
++  return svg;
++}
++
++/** 建一个滤镜（同一个 id 只建一次），内容由 shared/color 的纯函数生成。 */
++function ensureFilter(id: string, value: unknown): void {
++  if (document.getElementById(id)) return;
++  const svg = ensureContainer();
++  const defs = svg.querySelector('defs');
++  if (!(defs instanceof SVGDefsElement)) return;
++  const NS = 'http://www.w3.org/2000/svg';
++  const filter = document.createElementNS(NS, 'filter');
++  filter.setAttribute('id', id);
++  // SVG 滤镜默认在 linearRGB 空间计算，与 CSS hue-rotate 的 sRGB 口径不同；这里必须钉死 sRGB。
++  filter.setAttribute('color-interpolation-filters', 'sRGB');
++  filter.setAttribute('x', '-10%');
++  filter.setAttribute('y', '-10%');
++  filter.setAttribute('width', '120%');
++  filter.setAttribute('height', '120%');
++  filter.innerHTML = colorFilterContent(id, value);
++  defs.appendChild(filter);
++}
++
++/**
++ * 注入 / 更新主颜色滤镜（跟随宠物配置）。
++ *
++ * 每次渲染都可调用：首次建定义，之后只改 hueRotate / saturate / brightness 三个节点的值。
++ *
++ * @param value - 成品配置里的 color 段。
++ */
++export function ensureColorFilter(value: unknown): void {
++  if (typeof document === 'undefined') return;
++  ensureFilter(COLOR_FILTER_ID, value);
++  const params = colorFilterParams(value);
++  const hue = document.getElementById(COLOR_FILTER_ID + '-hue');
++  if (hue) hue.setAttribute('values', params.hueRotate);
++  const sat = document.getElementById(COLOR_FILTER_ID + '-sat');
++  if (sat) sat.setAttribute('values', params.saturate);
++  const bright = document.getElementById(COLOR_FILTER_ID + '-bright');
++  if (bright) {
++    for (const fn of Array.from(bright.children)) fn.setAttribute('slope', params.brightness);
++  }
++}
++
++/**
++ * 取一个预设色板缩略图用的滤镜 url（首次调用时建定义）。
++ *
++ * @param index - 预设序号（0 起），同一序号复用同一个滤镜。
++ * @param value - 该预设的颜色。
++ * @returns 形如 `url(#dsh-pet-color-preset-0)` 的 CSS filter 值。
++ */
++export function presetFilterUrl(index: number, value: ColorConfig): string {
++  if (typeof document === 'undefined') return '';
++  const id = PRESET_ID_PREFIX + index;
++  if (!createdPresets.has(id)) {
++    ensureFilter(id, value);
++    createdPresets.add(id);
++  }
++  return 'url(#' + id + ')';
++}
+diff --git a/dsh-pet/src/client/settings.ts b/dsh-pet/src/client/settings.ts
+--- a/dsh-pet/src/client/settings.ts
++++ b/dsh-pet/src/client/settings.ts
+@@ -7,14 +7,16 @@
+  */
+ import { ROUTE_PATH } from '../shared/constants.ts';
+ import { avatarUrl } from '../shared/avatar.ts';
++import { DEFAULT_COLOR } from '../shared/color.ts';
+ import { DEFAULT_FONT } from '../shared/fonts.ts';
+ import { DEFAULT_PHYSICS } from '../shared/physics.ts';
+-import type { FontConfig, ModelSelection, PhysicsParams, Weights } from '../shared/types.ts';
++import type { ColorConfig, FontConfig, ModelSelection, PhysicsParams, Weights } from '../shared/types.ts';
+ import type { FunctionComponent } from 'react';
+ import { requestNotificationPermission } from './notify.ts';
+ import { injectSettingsCss } from './settings/css.ts';
+ import { type Feedback, makeActions } from './settings/actions.ts';
+ import { petBridge } from './settings/bridge.ts';
++import { makeColorCard } from './settings/color-card.ts';
+ import { type MergedConfig, readConfigEntries, readMainConfig } from './settings/config/index.ts';
+ import { type DialogState, makeDialog } from './settings/dialog.ts';
+ import { makeFontCard } from './settings/font-card.ts';
+@@ -78,6 +80,7 @@
+   const GlobalCard = makeGlobalCard(rt);
+   const VoiceCard = makeVoiceCard(rt, VoicePicker);
+   const FontCard = makeFontCard(rt);
++  const ColorCard = makeColorCard(rt);
+   const ModelCard = makeModelCard(rt, ModelPicker);
+   const PhysicsCard = makePhysicsCard(rt);
+   const MotionCard = makeMotionCard(rt);
+@@ -164,6 +167,8 @@
+     const [physics, setPhysics] = useState<PhysicsParams>({ ...DEFAULT_PHYSICS });
+     // 字体（全局默认）：与 physics 同一套语义；初值仅占位，成品加载成功后才允许编辑与保存。
+     const [font, setFont] = useState<FontConfig>({ ...DEFAULT_FONT });
++    // 颜色（全局默认）：与 physics / font 同一套语义；初值仅占位，成品加载成功后才允许编辑与保存。
++    const [color, setColor] = useState<ColorConfig>({ ...DEFAULT_COLOR });
+     // 动作频率权重（main 条目）：三项合计 ≤ 100，随机动作是余量；随「保存」整包写入。
+     const [weights, setWeights] = useState<Weights>({ ...DEFAULT_WEIGHTS });
+     // AI 模型（条目级）：碎碎念 / 对话各自的服务商与模型，两者都留空 = 跟随当前对话；随「保存」整包写入。
+@@ -200,6 +205,7 @@
+         if (patch.voiceTodoEnabled !== undefined) setVoiceTodoEnabled(patch.voiceTodoEnabled);
+         if (patch.physics !== undefined) setPhysics(patch.physics);
+         if (patch.font !== undefined) setFont(patch.font);
++        if (patch.color !== undefined) setColor(patch.color);
+         if (patch.animationWeights !== undefined) setWeights(patch.animationWeights);
+         if (patch.whisperModel !== undefined) setWhisperModel(patch.whisperModel);
+         if (patch.chatModel !== undefined) setChatModel(patch.chatModel);
+@@ -282,8 +288,9 @@
+     const setGlobalFlag = (key: GlobalFlagKey, value: boolean): void => flagSetters[key](value);
+     const setChatFlag = (key: ChatFlagKey, value: boolean): void => flagSetters[key](value);
+ 
+-    /** 局部补丁写入：字体与物理参数都是「整段对象 + 改几个字段」。 */
++    /** 局部补丁写入：字体、颜色与物理参数都是「整段对象 + 改几个字段」。 */
+     const patchFont = (patch: Partial<FontConfig>): void => setFont((current) => ({ ...current, ...patch }));
++    const patchColor = (patch: Partial<ColorConfig>): void => setColor((current) => ({ ...current, ...patch }));
+     const patchPhysics = (patch: Partial<PhysicsParams>): void => setPhysics((current) => ({ ...current, ...patch }));
+ 
+     /** 两个模型字段各有一份状态，卡片只回传键名。 */
+@@ -316,6 +323,7 @@
+         chatMemoryRounds: chatMemory,
+         chatImageLimit,
+         font,
++        color,
+         animationWeights: weights,
+       }),
+       busy: () => busy,
+@@ -385,6 +393,7 @@
+           onSave: () => void write.save(),
+           onRemove: requestRemove,
+         }),
++        h(ColorCard, { busy, color, onChange: patchColor }),
+         h(GlobalCard, { busy, values: globalFlags, onChange: setGlobalFlag }),
+         h(VoiceCard, {
+           busy,
+diff --git a/dsh-pet/src/client/settings/color-card.ts b/dsh-pet/src/client/settings/color-card.ts
+new file mode 100644
+--- /dev/null
++++ b/dsh-pet/src/client/settings/color-card.ts
+@@ -0,0 +1,212 @@
++/**
++ * 桌宠颜色卡（全局默认）：一张实时预览 + 8 个预设色板 + 色相 / 饱和度 / 亮度三个滑杆 + 「恢复原色」。
++ * 只改本地状态，随「保存」整包写入用户配置。
++ *
++ * 预览与色板复用宠物渲染那套「只换头发 / 耳朵 / 尾巴」的 SVG 掩膜滤镜（shared/color +
++ * client/pet/color-filter）：颜色只作用于蓝毛区域，皮肤、眼睛与服饰保持原色；默认色是恒等变换，
++ * 不启用滤镜。渲染时调 `ensureColorFilter` 幂等地注入主滤镜并更新三个参数。
++ * @module dsh-pet/src/client/settings/color-card
++ */
++import type { ChangeEvent, FunctionComponent } from 'react';
++import { COLOR_RANGE, DEFAULT_COLOR, imageColorFilterOf } from '../../shared/color.ts';
++import { ROUTE_PATH } from '../../shared/constants.ts';
++import type { ColorConfig } from '../../shared/types.ts';
++import { ensureColorFilter, presetFilterUrl } from '../pet/color-filter.ts';
++import type { SettingsRuntime } from './runtime.ts';
++import { makeUiKit } from './ui.ts';
++
++/** 颜色卡的输入。 */
++export interface ColorCardProps {
++  /** 保存中或配置未就绪时禁用全部控件。 */
++  busy: boolean;
++  /** 当前颜色（色相 / 饱和度 / 亮度）。 */
++  color: ColorConfig;
++  /** 改颜色的若干字段。 */
++  onChange: (patch: Partial<ColorConfig>) => void;
++}
++
++/** 一个预设色板：文案键 + 该预设的三项值。 */
++interface ColorPreset {
++  /** 文案键（键集真源在 locales/zh.ts）。 */
++  readonly labelKey: string;
++  /** 该预设对应的颜色值。 */
++  readonly color: ColorConfig;
++}
++
++/** 预设顺序即色板顺序：第一个是原色（= 默认值），最后一个是灰度。 */
++const COLOR_PRESETS: readonly ColorPreset[] = [
++  { labelKey: 'colorPresetOriginal', color: { ...DEFAULT_COLOR } },
++  { labelKey: 'colorPresetSakura', color: { hue: 120, saturation: 100, brightness: 100 } },
++  { labelKey: 'colorPresetMint', color: { hue: 270, saturation: 100, brightness: 100 } },
++  { labelKey: 'colorPresetAmber', color: { hue: 195, saturation: 100, brightness: 100 } },
++  { labelKey: 'colorPresetViolet', color: { hue: 60, saturation: 100, brightness: 100 } },
++  { labelKey: 'colorPresetCoral', color: { hue: 150, saturation: 100, brightness: 100 } },
++  { labelKey: 'colorPresetIce', color: { hue: 330, saturation: 100, brightness: 100 } },
++  { labelKey: 'colorPresetMono', color: { hue: 0, saturation: 0, brightness: 100 } },
++];
++
++/**
++ * 预览与色板共用的角色图：透明背景，正好把头发 / 耳朵 / 尾巴露出来。
++ * 走宿主的 `/pic/<file>` 路由（包内 assets/pic）；不带 root / 版本参数，换图靠插件版本。
++ */
++const PREVIEW_SRC = ROUTE_PATH + '/pic/color-preview.png';
++
++/** 三项完全相等才算选中该预设（不做近似，预设本身就是精确值）。 */
++const sameColor = (a: ColorConfig, b: ColorConfig): boolean =>
++  a.hue === b.hue && a.saturation === b.saturation && a.brightness === b.brightness;
++
++/**
++ * 造颜色卡。
++ *
++ * @param rt - 注入的 react 能力与翻译函数。
++ * @returns 卡片组件。
++ */
++export function makeColorCard(rt: SettingsRuntime): FunctionComponent<ColorCardProps> {
++  const { h, t } = rt;
++  const { cardHead, q } = makeUiKit({ h, t });
++
++  return function ColorCard(props: ColorCardProps) {
++    const { busy, color } = props;
++
++    // 主滤镜定义与参数跟随当前颜色：幂等，默认色也调（写入恒等参数，画面不变）。
++    ensureColorFilter(color);
++
++    /** 滑杆回调：按字段逐个写，避免用计算属性拼出 `Partial<ColorConfig>` 的宽类型。 */
++    const commitRange = (key: 'hue' | 'saturation' | 'brightness', value: number): void => {
++      if (key === 'hue') props.onChange({ hue: value });
++      else if (key === 'saturation') props.onChange({ saturation: value });
++      else props.onChange({ brightness: value });
++    };
++
++    /** 一个滑杆：上方是「标签 + 问号 + 当前值」，下方是 range 本体。 */
++    const rangeRow = (
++      labelKey: string,
++      hintKey: string,
++      key: 'hue' | 'saturation' | 'brightness',
++      unit: string,
++    ): ReturnType<typeof h> => {
++      const range = COLOR_RANGE[key];
++      return h('div', {
++        className: 'dsh-pet-cfg__rangeRow',
++        children: [
++          h('div', {
++            key: 'head',
++            className: 'dsh-pet-cfg__rangeHead',
++            children: [
++              h('span', {
++                key: 'label',
++                className: 'dsh-pet-cfg__flabel',
++                children: [t(labelKey), q(t(hintKey))],
++              }),
++              h('span', {
++                key: 'val',
++                className: 'dsh-pet-cfg__rangeVal',
++                children: String(color[key]) + unit,
++              }),
++            ],
++          }),
++          h('input', {
++            key: 'range',
++            type: 'range',
++            className: 'dsh-pet-cfg__range',
++            min: String(range.min),
++            max: String(range.max),
++            step: '1',
++            value: color[key],
++            disabled: busy,
++            'aria-label': t(labelKey),
++            onChange: (e: ChangeEvent<HTMLInputElement>) => commitRange(key, Number(e.target.value)),
++          }),
++        ],
++      });
++    };
++
++    return h('div', {
++      className: 'dsh-pet-cfg__card',
++      children: [
++        cardHead(t('colorTitle'), t('colorHint')),
++        h('div', {
++          className: 'dsh-pet-cfg__colorRow',
++          children: [
++            // 左列：预览图。滤镜只引用颜色滤镜（图片不需要视频那层 alpha 修正）。
++            h('div', {
++              key: 'preview',
++              className: 'dsh-pet-cfg__colorPreview',
++              children: [
++                h('span', { key: 'label', className: 'dsh-pet-cfg__flabel', children: t('colorPreview') }),
++                h('img', {
++                  key: 'img',
++                  className: 'dsh-pet-cfg__colorPreviewImg',
++                  src: PREVIEW_SRC,
++                  alt: t('colorPreview'),
++                  style: { filter: imageColorFilterOf(color) },
++                  draggable: false,
++                }),
++              ],
++            }),
++            // 右列：预设色板、三个滑杆与恢复按钮。
++            h('div', {
++              key: 'panel',
++              className: 'dsh-pet-cfg__colorPanel',
++              children: [
++                h('div', {
++                  key: 'preset',
++                  className: 'dsh-pet-cfg__field',
++                  children: [
++                    h('span', {
++                      key: 'label',
++                      className: 'dsh-pet-cfg__flabel',
++                      children: t('colorPreset'),
++                    }),
++                    h('div', {
++                      key: 'swatches',
++                      className: 'dsh-pet-cfg__swatches',
++                      children: COLOR_PRESETS.map((preset, index) => {
++                        const active = sameColor(color, preset.color);
++                        return h('button', {
++                          key: preset.labelKey,
++                          type: 'button',
++                          className: 'dsh-pet-cfg__swatch' + (active ? ' is-active' : ''),
++                          title: t(preset.labelKey),
++                          'aria-label': t(preset.labelKey),
++                          'aria-pressed': active,
++                          disabled: busy,
++                          onClick: () => props.onChange({ ...preset.color }),
++                          children: h('img', {
++                            key: 'img',
++                            className: 'dsh-pet-cfg__swatchImg',
++                            src: PREVIEW_SRC,
++                            alt: '',
++                            'aria-hidden': 'true',
++                            draggable: false,
++                            // 每个色板一个静态滤镜（只建一次），不随主滤镜变化。
++                            style: { filter: presetFilterUrl(index, preset.color) },
++                          }),
++                        });
++                      }),
++                    }),
++                  ],
++                }),
++                rangeRow('colorHue', 'colorHueHint', 'hue', '°'),
++                rangeRow('colorSaturation', 'colorSaturationHint', 'saturation', '%'),
++                rangeRow('colorBrightness', 'colorBrightnessHint', 'brightness', '%'),
++                h('div', {
++                  key: 'actions',
++                  className: 'dsh-pet-cfg__colorActions',
++                  children: h('button', {
++                    key: 'reset',
++                    type: 'button',
++                    className: 'dsh-pet-cfg__btn is-sm',
++                    disabled: busy,
++                    onClick: () => props.onChange({ ...DEFAULT_COLOR }),
++                    children: t('colorReset'),
++                  }),
++                }),
++              ],
++            }),
++          ],
++        }),
++      ],
++    });
++  };
++}
+diff --git a/dsh-pet/src/client/settings/config/http.test.ts b/dsh-pet/src/client/settings/config/http.test.ts
+--- a/dsh-pet/src/client/settings/config/http.test.ts
++++ b/dsh-pet/src/client/settings/config/http.test.ts
+@@ -21,6 +21,7 @@
+   syncConfig,
+   type SaveFields,
+ } from './http.ts';
++import { DEFAULT_COLOR } from '../../../shared/color.ts';
+ 
+ /** 一次请求的记录。 */
+ interface Call {
+@@ -238,6 +239,7 @@
+       chatMemoryRounds: 5,
+       chatImageLimit: 10,
+       font: {},
++      color: { ...DEFAULT_COLOR },
+       animationWeights: { idle: 10, turn: 5, move: 5 },
+     } as unknown as SaveFields;
+     assert.deepEqual(Object.keys(buildSaveBody(fields)).sort(), [
+@@ -248,6 +250,7 @@
+       'chatMemoryRounds',
+       'chatModel',
+       'clickSoundEnabled',
++      'color',
+       'confineToScreen',
+       'font',
+       'notificationsEnabled',
+diff --git a/dsh-pet/src/client/settings/config/http.ts b/dsh-pet/src/client/settings/config/http.ts
+--- a/dsh-pet/src/client/settings/config/http.ts
++++ b/dsh-pet/src/client/settings/config/http.ts
+@@ -5,7 +5,7 @@
+  * @module dsh-pet/src/client/settings/config/http
+  */
+ import { ROUTE_PATH } from '../../../shared/constants.ts';
+-import type { FontConfig, ModelSelection, Pet, PhysicsParams, Weights } from '../../../shared/types.ts';
++import type { ColorConfig, FontConfig, ModelSelection, Pet, PhysicsParams, Weights } from '../../../shared/types.ts';
+ import type { ModelCatalogGroup } from '../picker/index.ts';
+ import type { MergedConfig } from './read.ts';
+ 
+@@ -53,6 +53,8 @@
+   chatMemoryRounds: number;
+   chatImageLimit: number;
+   font: FontConfig;
++  /** 宠物本体颜色滤镜（色相 / 饱和度 / 亮度）。 */
++  color: ColorConfig;
+   /** 动作频率权重（main 条目）：三项合计 ≤ 100，随机动作是余量。 */
+   animationWeights: Weights;
+ }
+@@ -91,6 +93,7 @@
+     chatMemoryRounds: fields.chatMemoryRounds,
+     chatImageLimit: fields.chatImageLimit,
+     font: fields.font,
++    color: fields.color,
+     animationWeights: fields.animationWeights,
+   };
+ }
+diff --git a/dsh-pet/src/client/settings/config/read.ts b/dsh-pet/src/client/settings/config/read.ts
+--- a/dsh-pet/src/client/settings/config/read.ts
++++ b/dsh-pet/src/client/settings/config/read.ts
+@@ -4,9 +4,10 @@
+  * 与写方向（`http.ts`）分开：这里纯解析，不发请求、不碰状态。
+  * @module dsh-pet/src/client/settings/config/read
+  */
++import { DEFAULT_COLOR } from '../../../shared/color.ts';
+ import { DEFAULT_FONT } from '../../../shared/fonts.ts';
+ import { DEFAULT_PHYSICS } from '../../../shared/physics.ts';
+-import type { FontConfig, ModelSelection, Pet, PhysicsParams, Weights } from '../../../shared/types.ts';
++import type { ColorConfig, FontConfig, ModelSelection, Pet, PhysicsParams, Weights } from '../../../shared/types.ts';
+ import { parseWeights } from '../../../shared/weights.ts';
+ 
+ /** 宿主返回的成品聚合：`main` 是大配置条目，其余键是文件定义的其他宠物条目。 */
+@@ -40,6 +41,8 @@
+   physics?: PhysicsParams;
+   /** 字体：同物理参数。 */
+   font?: FontConfig;
++  /** 宠物本体颜色滤镜：同物理参数（成品已填满，缺子键再用内置默认兜底一次）。 */
++  color?: ColorConfig;
+   /** 动作频率权重（main 条目）：缺省表示这次响应里没有可信值。 */
+   animationWeights?: Weights;
+   whisperModel?: ModelSelection;
+@@ -93,6 +96,9 @@
+   if (main.font && typeof main.font === 'object') {
+     patch.font = { ...DEFAULT_FONT, ...(main.font as FontConfig) };
+   }
++  if (main.color && typeof main.color === 'object') {
++    patch.color = { ...DEFAULT_COLOR, ...(main.color as ColorConfig) };
++  }
+   const weights = parseWeights(main.animationWeights);
+   if (weights) patch.animationWeights = weights;
+   const whisperModel = readModel(main.whisperModel);
+diff --git a/dsh-pet/src/client/settings/config/validate-form.test.ts b/dsh-pet/src/client/settings/config/validate-form.test.ts
+--- a/dsh-pet/src/client/settings/config/validate-form.test.ts
++++ b/dsh-pet/src/client/settings/config/validate-form.test.ts
+@@ -10,6 +10,7 @@
+ import assert from 'node:assert/strict';
+ 
+ import { validateForm, type FormValues } from './validate-form.ts';
++import { DEFAULT_COLOR } from '../../../shared/color.ts';
+ import { DEFAULT_FONT, FONT_SIZE_MAX } from '../../../shared/fonts.ts';
+ import { DEFAULT_PHYSICS } from '../../../shared/physics.ts';
+ import type { Pet } from '../../../shared/types.ts';
+@@ -32,6 +33,7 @@
+   chatMemory: 5,
+   chatImageLimit: 10,
+   font: { ...DEFAULT_FONT },
++  color: { ...DEFAULT_COLOR },
+   ...overrides,
+ });
+ 
+diff --git a/dsh-pet/src/client/settings/config/validate-form.ts b/dsh-pet/src/client/settings/config/validate-form.ts
+--- a/dsh-pet/src/client/settings/config/validate-form.ts
++++ b/dsh-pet/src/client/settings/config/validate-form.ts
+@@ -4,13 +4,20 @@
+  * 纯函数：只看传入的值，返回第一个不合格项的文案键，顺序即提示优先级。
+  * @module dsh-pet/src/client/settings/config/validate-form
+  */
++import { isColorValid } from '../../../shared/color.ts';
+ import { FONT_PRESETS, FONT_SIZE_MAX, FONT_SIZE_MIN } from '../../../shared/fonts.ts';
+ import { isValidSizePercent } from '../../../shared/pet-size.ts';
+-import type { FontConfig, ModelSelection, Pet, PhysicsParams } from '../../../shared/types.ts';
++import type { ColorConfig, FontConfig, ModelSelection, Pet, PhysicsParams } from '../../../shared/types.ts';
+ 
+ /** 校验失败时返回的文案键。 */
+ export type InvalidKey =
+-  'invalid' | 'invalidPhysics' | 'invalidModel' | 'invalidChatMemory' | 'invalidChatImageLimit' | 'invalidFont';
++  | 'invalid'
++  | 'invalidPhysics'
++  | 'invalidModel'
++  | 'invalidChatMemory'
++  | 'invalidChatImageLimit'
++  | 'invalidFont'
++  | 'invalidColor';
+ 
+ /** 保存前要校验的全部表单值。 */
+ export interface FormValues {
+@@ -21,6 +28,7 @@
+   chatMemory: number;
+   chatImageLimit: number;
+   font: FontConfig;
++  color: ColorConfig;
+ }
+ 
+ /** 一处「服务商 + 模型」是否合法：要么都留空（跟随当前对话），要么都非空。 */
+@@ -69,5 +77,7 @@
+   // 0 = 不限制，合法。
+   if (!Number.isFinite(values.chatImageLimit) || values.chatImageLimit < 0) return 'invalidChatImageLimit';
+   if (!fontValid(values.font)) return 'invalidFont';
++  // 颜色：三项都必须在且都在区间内（与宿主 isColorValid 同一份规则）。
++  if (!isColorValid(values.color)) return 'invalidColor';
+   return null;
+ }
+diff --git a/dsh-pet/src/client/settings/config/write-flow.ts b/dsh-pet/src/client/settings/config/write-flow.ts
+--- a/dsh-pet/src/client/settings/config/write-flow.ts
++++ b/dsh-pet/src/client/settings/config/write-flow.ts
+@@ -68,6 +68,7 @@
+       chatMemory: fields.chatMemoryRounds,
+       chatImageLimit: fields.chatImageLimit,
+       font: fields.font,
++      color: fields.color,
+     });
+     if (invalid !== null) {
+       setMsg({ kind: 'err', text: t(invalid) });
+diff --git a/dsh-pet/src/client/settings/css.ts b/dsh-pet/src/client/settings/css.ts
+--- a/dsh-pet/src/client/settings/css.ts
++++ b/dsh-pet/src/client/settings/css.ts
+@@ -99,6 +99,28 @@
+   // 竖排时没有「右侧两行」可撑：头像回到 72px 的方块，否则会被拉成整宽的大图。
+   '@container (max-width:400px){.dsh-pet-cfg__topRow{grid-template-columns:minmax(0,1fr)}.dsh-pet-cfg__avatarCol{width:72px}.dsh-pet-cfg__avatarImg{height:72px;min-height:0}}',
+ 
++  // 颜色卡：左列实时预览，右列预设色板 + 三个滑杆 + 恢复原色。
++  // 预览与色板共用一张透明背景的角色图：object-fit:contain 保住整只角色的比例，不裁掉耳朵 / 尾巴尖；
++  // 预览不再画 v1 那个 72px 的方形底与边框（会在透明背景上切出一个突兀的方块）。
++  // 颜色只取 token：色板底色用 bg-layer-1、选中框用 state-business-primary，深浅色主题都不写死。
++  '.dsh-pet-cfg__colorRow{display:flex;flex-wrap:wrap;gap:14px 18px;align-items:flex-start}',
++  '.dsh-pet-cfg__colorPreview{display:flex;flex-direction:column;align-items:center;gap:4px;flex:none}',
++  '.dsh-pet-cfg__colorPreviewImg{display:block;width:120px;height:120px;object-fit:contain}',
++  '.dsh-pet-cfg__colorPanel{display:flex;flex-direction:column;gap:10px;flex:1 1 260px;min-width:0}',
++  '.dsh-pet-cfg__swatches{display:flex;flex-wrap:wrap;align-items:center;gap:8px}',
++  '.dsh-pet-cfg__swatch{display:inline-flex;align-items:center;justify-content:center;flex:none;width:44px;height:44px;padding:0;overflow:hidden;border:1px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-layer-1);cursor:pointer;outline:none}',
++  '.dsh-pet-cfg__swatch:hover:not(:disabled){border-color:var(--dsw-alias-state-business-primary)}',
++  '.dsh-pet-cfg__swatch:focus-visible{box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary))}',
++  '.dsh-pet-cfg__swatch.is-active{border-color:var(--dsw-alias-state-business-primary);box-shadow:0 0 0 2px var(--dsw-alias-state-business-primary)}',
++  '.dsh-pet-cfg__swatch:disabled{opacity:.5;cursor:default}',
++  '.dsh-pet-cfg__swatchImg{display:block;width:100%;height:100%;object-fit:contain}',
++  '.dsh-pet-cfg__rangeRow{display:flex;flex-direction:column;gap:4px}',
++  '.dsh-pet-cfg__rangeHead{display:flex;align-items:center;gap:8px}',
++  '.dsh-pet-cfg__range{width:100%;margin:0;accent-color:var(--dsw-alias-state-business-primary);cursor:pointer}',
++  '.dsh-pet-cfg__range:disabled{cursor:default}',
++  '.dsh-pet-cfg__rangeVal{margin-left:auto;min-width:44px;font-size:12px;font-variant-numeric:tabular-nums;text-align:right;color:var(--dsw-alias-label-secondary)}',
++  '.dsh-pet-cfg__colorActions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}',
++
+   '.dsh-pet-cfg__inp{box-sizing:border-box;width:100%;min-height:28px;padding:4px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;outline:none}',
+   '.dsh-pet-cfg__inp:focus{border-color:var(--dsw-alias-state-business-primary)}',
+   '.dsh-pet-cfg__inp:disabled{color:var(--dsw-alias-label-tertiary);cursor:default}',
+diff --git a/dsh-pet/src/client/settings/locales/de.ts b/dsh-pet/src/client/settings/locales/de.ts
+--- a/dsh-pet/src/client/settings/locales/de.ts
++++ b/dsh-pet/src/client/settings/locales/de.ts
+@@ -223,6 +223,27 @@
+   'font.simsun': 'SimSun',
+   'font.comic': 'Comic Sans MS',
+   'font.system': 'Systemstandard',
++  colorTitle: 'Pet-Farbe',
++  colorHint:
++    'Färbt nur Haare, Ohren und Schwanz ein: Aus dem blauen Fell wird eine Maske erzeugt, Haut, Augen und Dienstmädchen-Outfit behalten also ihre Originalfarbe. Die Vorschau ändert sich beim Ziehen; das Pet ändert sich nach „Speichern" (im Desktop-Modus wird das Pet-Fenster einmal neu gestartet).',
++  colorPreview: 'Haarfarben-Vorschau',
++  colorPreset: 'Voreinstellungen',
++  colorReset: 'Originalfarbe wiederherstellen',
++  colorHue: 'Farbton',
++  colorHueHint: '0–360 Grad: Farbton-Drehung für Haare, Ohren und Schwanz; 0 = Original. Haut und Outfit bleiben unverändert.',
++  colorSaturation: 'Sättigung',
++  colorSaturationHint: '0–200 %: 100 % = unverändert, 0 = Haare vollständig grau (nur Haare, Ohren und Schwanz).',
++  colorBrightness: 'Helligkeit',
++  colorBrightnessHint: '20–200 %: 100 % = unverändert, kleiner = dunkler (nur Haare, Ohren und Schwanz).',
++  colorPresetOriginal: 'Original',
++  colorPresetSakura: 'Sakura',
++  colorPresetMint: 'Minze',
++  colorPresetAmber: 'Bernstein',
++  colorPresetViolet: 'Violett',
++  colorPresetCoral: 'Koralle',
++  colorPresetIce: 'Eisblau',
++  colorPresetMono: 'Graustufen',
++  invalidColor: 'Ungültige Farbe: Farbton 0–360, Sättigung 0–200, Helligkeit 20–200.',
+   modelTitle: 'Chat & Modelle',
+   modelHint:
+     'Welches Modell Flüstern und Chat jeweils nutzen und wie viel Verlauf jeder Chat-Aufruf mitführt. „Aktueller Konversation folgen" = das Modell, das Ihre aktuelle Konversation verwendet (Standard). Globaler Standard: gilt für alle Pets, ein Pet-Pack kann ihn in seiner Art-Datei überschreiben. Die Optionen stammen aus derselben Quelle wie die Modellauswahl von DSH und werden vom Host live geliefert.',
+diff --git a/dsh-pet/src/client/settings/locales/en.ts b/dsh-pet/src/client/settings/locales/en.ts
+--- a/dsh-pet/src/client/settings/locales/en.ts
++++ b/dsh-pet/src/client/settings/locales/en.ts
+@@ -223,6 +223,28 @@
+   'font.simsun': 'SimSun',
+   'font.comic': 'Comic Sans MS',
+   'font.system': 'System default',
++  colorTitle: 'Color',
++  colorHint:
++    'Recolor only the hair, ears and tail: a mask is built from the blue fur, so skin, eyes and the maid outfit keep their original colors. The preview updates as you drag; the pet changes after you click "Save" (desktop mode restarts the pet window once).',
++  colorPreview: 'Hair color preview',
++  colorPreset: 'Presets',
++  colorReset: 'Reset to original',
++  colorHue: 'Hue',
++  colorHueHint:
++    '0–360 degrees: hue rotation for the hair, ears and tail; 0 = original. Skin and outfit are unaffected.',
++  colorSaturation: 'Saturation',
++  colorSaturationHint: '0–200%: 100% = unchanged, 0 = fully grayscale hair (hair, ears and tail only).',
++  colorBrightness: 'Brightness',
++  colorBrightnessHint: '20–200%: 100% = unchanged, lower is darker (hair, ears and tail only).',
++  colorPresetOriginal: 'Original',
++  colorPresetSakura: 'Sakura',
++  colorPresetMint: 'Mint',
++  colorPresetAmber: 'Amber',
++  colorPresetViolet: 'Violet',
++  colorPresetCoral: 'Coral',
++  colorPresetIce: 'Ice',
++  colorPresetMono: 'Grayscale',
++  invalidColor: 'Invalid color: hue 0–360, saturation 0–200, brightness 20–200.',
+   modelTitle: 'Chat & models',
+   modelHint:
+     'Which model each of whisper and chat uses, and how much history every chat request carries. "Follow current conversation" uses the model your current conversation is on (default). Global default: applies to every pet, and a pet pack may override it in its own kind file. The options come from the same source as the DSH model picker, served live by the host.',
+diff --git a/dsh-pet/src/client/settings/locales/es.ts b/dsh-pet/src/client/settings/locales/es.ts
+--- a/dsh-pet/src/client/settings/locales/es.ts
++++ b/dsh-pet/src/client/settings/locales/es.ts
+@@ -228,6 +228,27 @@
+   'font.simsun': 'SimSun',
+   'font.comic': 'Comic Sans MS',
+   'font.system': 'Predeterminada del sistema',
++  colorTitle: 'Color de la mascota',
++  colorHint:
++    'Cambia solo el color del pelo, las orejas y la cola: se genera una máscara a partir del pelaje azul, así que la piel, los ojos y el vestido de sirvienta conservan su color original. La vista previa cambia al arrastrar; la mascota cambia tras pulsar «Guardar» (en modo escritorio la ventana de la mascota se reinicia una vez).',
++  colorPreview: 'Vista previa del color del pelo',
++  colorPreset: 'Ajustes preestablecidos',
++  colorReset: 'Restablecer color original',
++  colorHue: 'Tono',
++  colorHueHint: '0–360 grados: rotación de tono del pelo, las orejas y la cola; 0 = original. La piel y la ropa no se ven afectadas.',
++  colorSaturation: 'Saturación',
++  colorSaturationHint: '0–200 %: 100 % = sin cambios, 0 = pelo totalmente en escala de grises (solo pelo, orejas y cola).',
++  colorBrightness: 'Brillo',
++  colorBrightnessHint: '20–200 %: 100 % = sin cambios, cuanto menor, más oscuro (solo pelo, orejas y cola).',
++  colorPresetOriginal: 'Original',
++  colorPresetSakura: 'Sakura',
++  colorPresetMint: 'Menta',
++  colorPresetAmber: 'Ámbar',
++  colorPresetViolet: 'Violeta',
++  colorPresetCoral: 'Coral',
++  colorPresetIce: 'Hielo',
++  colorPresetMono: 'Escala de grises',
++  invalidColor: 'Color no válido: tono 0–360, saturación 0–200, brillo 20–200.',
+   modelTitle: 'Chat y modelos',
+   modelHint:
+     'Qué modelo usa cada uno de susurros y chat, y cuánto historial lleva cada solicitud de chat. "Seguir la conversación actual" usa el modelo de tu conversación actual (predeterminado). Valor predeterminado global: se aplica a todas las mascotas y un pet pack puede sobrescribirlo en el archivo de su propio tipo. Las opciones vienen de la misma fuente que el selector de modelos de DSH y el host las sirve en vivo.',
+diff --git a/dsh-pet/src/client/settings/locales/fr.ts b/dsh-pet/src/client/settings/locales/fr.ts
+--- a/dsh-pet/src/client/settings/locales/fr.ts
++++ b/dsh-pet/src/client/settings/locales/fr.ts
+@@ -227,6 +227,27 @@
+   'font.simsun': 'SimSun',
+   'font.comic': 'Comic Sans MS',
+   'font.system': 'Police système',
++  colorTitle: 'Couleur du compagnon',
++  colorHint:
++    "Change uniquement la couleur des cheveux, des oreilles et de la queue : un masque est construit à partir de la fourrure bleue, la peau, les yeux et la tenue de soubrette gardent donc leur couleur d'origine. L'aperçu change pendant le glissement ; le compagnon change après avoir cliqué sur « Enregistrer » (en mode bureau, la fenêtre du compagnon redémarre une fois).",
++  colorPreview: 'Aperçu de la couleur des cheveux',
++  colorPreset: 'Préréglages',
++  colorReset: "Couleur d'origine",
++  colorHue: 'Teinte',
++  colorHueHint: "0–360 degrés : rotation de teinte des cheveux, des oreilles et de la queue ; 0 = original. La peau et la tenue ne sont pas affectées.",
++  colorSaturation: 'Saturation',
++  colorSaturationHint: '0–200 % : 100 % = inchangé, 0 = cheveux entièrement en niveaux de gris (cheveux, oreilles et queue uniquement).',
++  colorBrightness: 'Luminosité',
++  colorBrightnessHint: '20–200 % : 100 % = inchangé, plus petit = plus sombre (cheveux, oreilles et queue uniquement).',
++  colorPresetOriginal: 'Original',
++  colorPresetSakura: 'Sakura',
++  colorPresetMint: 'Menthe',
++  colorPresetAmber: 'Ambre',
++  colorPresetViolet: 'Violet',
++  colorPresetCoral: 'Corail',
++  colorPresetIce: 'Glace',
++  colorPresetMono: 'Niveaux de gris',
++  invalidColor: 'Couleur invalide : teinte 0–360, saturation 0–200, luminosité 20–200.',
+   modelTitle: 'Discussion et modèles',
+   modelHint:
+     "Quel modèle utilisent les murmures et la discussion, et combien d'historique chaque requête transporte. « Suivre la conversation actuelle » utilise le modèle de votre conversation en cours (par défaut). Valeur globale par défaut : s'applique à tous les compagnons, et un pet pack peut la remplacer dans son propre fichier de type. Les options viennent de la même source que le sélecteur de modèles de DSH, fournies en direct par l'hôte.",
+diff --git a/dsh-pet/src/client/settings/locales/ja.ts b/dsh-pet/src/client/settings/locales/ja.ts
+--- a/dsh-pet/src/client/settings/locales/ja.ts
++++ b/dsh-pet/src/client/settings/locales/ja.ts
+@@ -218,6 +218,27 @@
+   'font.simsun': 'SimSun',
+   'font.comic': 'Comic Sans MS',
+   'font.system': 'システムデフォルト',
++  colorTitle: 'ペットの色',
++  colorHint:
++    '髪・耳・しっぽだけを染めます：青い毛の領域からマスクを作り、肌・目・メイド服は元の色のまま。スライダーを動かすとプレビューがリアルタイムに変わり、「保存」を押すとペットの色が変わります（デスクトップモードではペットウィンドウが一度再起動します）。',
++  colorPreview: '髪の色プレビュー',
++  colorPreset: 'プリセット',
++  colorReset: '元の色に戻す',
++  colorHue: '色相',
++  colorHueHint: '0～360 度：髪・耳・しっぽの色相を回転。0 = 元の色。肌と服には影響しません。',
++  colorSaturation: '彩度',
++  colorSaturationHint: '0～200%：100% = 変化なし、0 = 髪が完全なグレースケール（髪・耳・しっぽのみ）。',
++  colorBrightness: '明るさ',
++  colorBrightnessHint: '20～200%：100% = 変化なし、小さいほど暗くなります（髪・耳・しっぽのみ）。',
++  colorPresetOriginal: '元の色',
++  colorPresetSakura: '桜ピンク',
++  colorPresetMint: 'ミント',
++  colorPresetAmber: 'アンバー',
++  colorPresetViolet: 'バイオレット',
++  colorPresetCoral: 'コーラル',
++  colorPresetIce: 'アイスブルー',
++  colorPresetMono: 'グレースケール',
++  invalidColor: '色のパラメータが不正です：色相 0～360、彩度 0～200、明るさ 20～200。',
+   modelTitle: '会話とモデル',
+   modelHint:
+     'ひとりごととチャットがそれぞれどのモデルを使うか、またチャットが毎回何ラウンドの履歴をコンテキストに含めるか。「現在の会話に従う」= 現在の会話で使っているモデルを使用（デフォルト）。グローバルデフォルト：すべてのペットに適用され、pet pack は自身の種類ファイルで個別に上書きできます。選択肢は DSH のモデルピッカーと同じソースからホストがリアルタイムに提供します。',
+diff --git a/dsh-pet/src/client/settings/locales/pt.ts b/dsh-pet/src/client/settings/locales/pt.ts
+--- a/dsh-pet/src/client/settings/locales/pt.ts
++++ b/dsh-pet/src/client/settings/locales/pt.ts
+@@ -225,6 +225,27 @@
+   'font.simsun': 'SimSun',
+   'font.comic': 'Comic Sans MS',
+   'font.system': 'Padrão do sistema',
++  colorTitle: 'Cor do pet',
++  colorHint:
++    'Muda apenas a cor do cabelo, das orelhas e da cauda: a máscara é gerada a partir do pelo azul, então a pele, os olhos e o vestido de empregada mantêm a cor original. A prévia abaixo muda ao arrastar; o pet muda depois de clicar em "Salvar" (no modo desktop a janela do pet é reiniciada uma vez).',
++  colorPreview: 'Prévia da cor do cabelo',
++  colorPreset: 'Predefinições',
++  colorReset: 'Restaurar cor original',
++  colorHue: 'Matiz',
++  colorHueHint: '0–360 graus: rotação de matiz do cabelo, das orelhas e da cauda; 0 = original. A pele e a roupa não são afetadas.',
++  colorSaturation: 'Saturação',
++  colorSaturationHint: '0–200%: 100% = inalterado, 0 = cabelo totalmente em escala de cinza (apenas cabelo, orelhas e cauda).',
++  colorBrightness: 'Brilho',
++  colorBrightnessHint: '20–200%: 100% = inalterado, menor = mais escuro (apenas cabelo, orelhas e cauda).',
++  colorPresetOriginal: 'Original',
++  colorPresetSakura: 'Sakura',
++  colorPresetMint: 'Menta',
++  colorPresetAmber: 'Âmbar',
++  colorPresetViolet: 'Violeta',
++  colorPresetCoral: 'Coral',
++  colorPresetIce: 'Gelo',
++  colorPresetMono: 'Escala de cinza',
++  invalidColor: 'Cor inválida: matiz 0–360, saturação 0–200, brilho 20–200.',
+   modelTitle: 'Conversa e modelos',
+   modelHint:
+     'Qual modelo o sussurro e a conversa usam, e quanta história cada pedido de conversa carrega. "Seguir a conversa atual" usa o modelo da conversa em que você está (padrão). Padrão global: vale para todos os pets, e um pet pack pode sobrescrever no arquivo do próprio tipo. As opções vêm da mesma fonte do seletor de modelos do DSH, servidas pelo host em tempo real.',
+diff --git a/dsh-pet/src/client/settings/locales/ru.ts b/dsh-pet/src/client/settings/locales/ru.ts
+--- a/dsh-pet/src/client/settings/locales/ru.ts
++++ b/dsh-pet/src/client/settings/locales/ru.ts
+@@ -226,6 +226,27 @@
+   'font.simsun': 'SimSun',
+   'font.comic': 'Comic Sans MS',
+   'font.system': 'Системный по умолчанию',
++  colorTitle: 'Цвет питомца',
++  colorHint:
++    'Меняет цвет только волос, ушей и хвоста: маска строится по области синей шерсти, поэтому кожа, глаза и костюм горничной сохраняют исходный цвет. Предпросмотр ниже меняется при перетаскивании; питомец изменится после нажатия «Сохранить» (в настольном режиме окно питомца один раз перезапустится).',
++  colorPreview: 'Предпросмотр цвета волос',
++  colorPreset: 'Пресеты',
++  colorReset: 'Вернуть исходный цвет',
++  colorHue: 'Тон',
++  colorHueHint: '0–360 градусов: поворот тона для волос, ушей и хвоста; 0 = исходный цвет. Кожа и одежда не затрагиваются.',
++  colorSaturation: 'Насыщенность',
++  colorSaturationHint: '0–200 %: 100 % = без изменений, 0 = волосы полностью серые (только волосы, уши и хвост).',
++  colorBrightness: 'Яркость',
++  colorBrightnessHint: '20–200 %: 100 % = без изменений, меньше = темнее (только волосы, уши и хвост).',
++  colorPresetOriginal: 'Исходный',
++  colorPresetSakura: 'Сакура',
++  colorPresetMint: 'Мята',
++  colorPresetAmber: 'Янтарь',
++  colorPresetViolet: 'Фиолетовый',
++  colorPresetCoral: 'Коралл',
++  colorPresetIce: 'Ледяной',
++  colorPresetMono: 'Оттенки серого',
++  invalidColor: 'Недопустимые параметры цвета: тон 0–360, насыщенность 0–200, яркость 20–200.',
+   modelTitle: 'Чат и модели',
+   modelHint:
+     'Какая модель используется для шёпота и для чата, и сколько истории каждый запрос чата несёт в контексте. «Следовать текущему диалогу» = использовать модель текущего диалога (по умолчанию). Глобальное значение по умолчанию: действует для всех питомцев, пакет питомца может переопределить в своём файле вида. Список тот же, что в выборе моделей DSH, и предоставляется хостом в реальном времени.',
+diff --git a/dsh-pet/src/client/settings/locales/zh.ts b/dsh-pet/src/client/settings/locales/zh.ts
+--- a/dsh-pet/src/client/settings/locales/zh.ts
++++ b/dsh-pet/src/client/settings/locales/zh.ts
+@@ -206,6 +206,27 @@
+   'font.simsun': '宋体',
+   'font.comic': '漫画体',
+   'font.system': '系统默认',
++  colorTitle: '桌宠颜色',
++  colorHint:
++    '只给头发、耳朵和尾巴换色：按蓝毛区域生成掩膜，皮肤、眼睛与女仆装保持原色。拖动滑杆时预览实时变化；点「保存」后宠物变色（桌面模式会重启一次宠物窗口）。',
++  colorPreview: '头发颜色预览',
++  colorPreset: '预设',
++  colorReset: '恢复原色',
++  colorHue: '色相',
++  colorHueHint: '0–360 度：头发 / 耳朵 / 尾巴的色相旋转，0 = 原色；皮肤与服饰不受影响。',
++  colorSaturation: '饱和度',
++  colorSaturationHint: '0–200%：100% = 不变，0 = 头发完全灰度（只作用于头发 / 耳朵 / 尾巴）。',
++  colorBrightness: '亮度',
++  colorBrightnessHint: '20–200%：100% = 不变，越小越暗（只作用于头发 / 耳朵 / 尾巴）。',
++  colorPresetOriginal: '原色',
++  colorPresetSakura: '樱粉',
++  colorPresetMint: '薄荷',
++  colorPresetAmber: '琥珀',
++  colorPresetViolet: '紫罗兰',
++  colorPresetCoral: '珊瑚',
++  colorPresetIce: '冰青',
++  colorPresetMono: '灰度',
++  invalidColor: '颜色参数非法：色相 0–360、饱和度 0–200、亮度 20–200',
+   modelTitle: '对话与模型',
+   modelHint:
+     '碎碎念与对话各自用哪个模型，以及对话每次带多少历史进上下文。选「跟随当前对话」= 用你当前对话正在用的那个模型（默认）。全局默认：对所有宠物生效，pet pack 可在自己种类文件里单独覆盖。选项与 DSH 的模型选择器同源，由宿主实时提供。',
+diff --git a/dsh-pet/src/host/config.test.ts b/dsh-pet/src/host/config.test.ts
+--- a/dsh-pet/src/host/config.test.ts
++++ b/dsh-pet/src/host/config.test.ts
+@@ -25,6 +25,7 @@
+   userConfigUnparsable,
+   type ConfigPaths,
+ } from './config.ts';
++import { setDefaultLogger } from './log-file.ts';
+ 
+ /** 内置默认配置的完整最小形态（animations 整段必须合法——合并是整段替换/整段回退） */
+ const BASE = {
+@@ -66,6 +67,9 @@
+     throwPower: 1.0,
+     petCollision: false,
+   },
++  // 宠物颜色（全局默认，与 physics / font 同级）：三项都「不变」= 默认原色。
++  // 合并是整段替换/整段回退，所以内置默认里必须有它，用户层写了才能覆盖、写坏了才能回退到它。
++  color: { hue: 0, saturation: 100, brightness: 100 },
+   whisperPrompt: '你是桌面宠物',
+   chatMemoryRounds: 4,
+   notificationsEnabled: true,
+@@ -1335,6 +1339,7 @@
+         physics: { ...(BASE_FULL.physics as Record<string, unknown>), petCollision: true, gravity: 999 },
+         animationWeights: { idle: 40, turn: 2, move: 3 },
+         confineToScreen: true,
++        color: { hue: 180, saturation: 120, brightness: 90 },
+         whisperImageEnabled: false,
+         chatImageEnabled: false,
+         chatAnimationEnabled: false,
+@@ -1356,6 +1361,7 @@
+     assert.equal(pig.chatAnimationEnabled, false, 'chatAnimationEnabled 应继承用户层');
+     assert.equal(pig.chatImageLimit, 4, 'chatImageLimit 应继承用户层');
+     assert.equal(pig.chatMemoryRounds, 9);
++    assert.deepEqual(pig.color, { hue: 180, saturation: 120, brightness: 90 }, 'color 应继承用户层（GLOBAL_DEFAULT_KEYS）');
+     assert.deepEqual(pig.whisperModel, { provider: 'p1', model: 'm1' });
+     assert.deepEqual(pig.chatModel, { provider: 'p2', model: 'm2' });
+     assert.deepEqual(pig.eventsRefreshSec, { balance: 900, whisper: 60 });
+@@ -1539,3 +1545,64 @@
+     assert.equal(r.removed, 4);
+   });
+ });
++
++describe('readAllConfig —— 宠物颜色 color（默认读取 / 非法回退）', () => {
++  test('用户层没写 → 读内置默认（三项「不变」= 不改画面）', () => {
++    assert.deepEqual(readAllConfig(withBase({})).main.color, BASE.color);
++  });
++
++  test('用户层写了合法值 → 覆盖内置默认', () => {
++    const merged = readAllConfig(withBase({}, { color: { hue: 120, saturation: 150, brightness: 80 } }));
++    assert.deepEqual(merged.main.color, { hue: 120, saturation: 150, brightness: 80 });
++  });
++
++  test('非法 color（缺子键 / 越界 / 非对象）→ 整段回落默认并告警', () => {
++    const logs: string[] = [];
++    setDefaultLogger({ warn: (message: string) => logs.push(message) });
++    try {
++      const bad: unknown[] = [
++        { hue: 120, saturation: 150 }, // 缺 brightness：整段非法，不从内置默认补子键
++        { hue: -1, saturation: 100, brightness: 100 }, // hue 越界（< 0）
++        { hue: 0, saturation: 201, brightness: 100 }, // saturation 越界（> 200）
++        { hue: 0, saturation: 100, brightness: 10 }, // brightness 越界（< 20）
++        'blue', // 非对象
++      ];
++      for (const color of bad) {
++        const merged = readAllConfig(withBase({}, { color }));
++        assert.deepEqual(merged.main.color, BASE.color, `${JSON.stringify(color)} 应整段回退默认`);
++      }
++      assert.ok(
++        logs.some((m) => m.includes('color')),
++        '非法 color 应留下一条告警（来自 mergeEntry 的 warnOnce）',
++      );
++    } finally {
++      setDefaultLogger(null);
++    }
++  });
++});
++
++describe('saveUserConfig —— 宠物颜色 color（白名单 + 透传保留）', () => {
++  const COLOR = { hue: 200, saturation: 130, brightness: 90 };
++
++  test('随请求体写入（归一化成三个数字）；未传时透传磁盘旧值；磁盘也没有则不凭空造', () => {
++    // 请求体传字符串也按数字落盘（与读取侧 colorValid 的 Number() 口径一致）
++    const written = saveOnce({ pets: PETS, color: { hue: '200', saturation: '130', brightness: '90' } });
++    assert.deepEqual(written?.color, COLOR, 'color 必须在 saveUserConfig 的白名单里且归一化成数字');
++    const fresh = saveOnce({ pets: PETS }) ?? {};
++    assert.equal('color' in fresh, false, '请求体没传、磁盘也没有时不得凭空造字段');
++    const kept = saveOnce({ pets: PETS }, { pets: PETS, color: { hue: 30, saturation: 100, brightness: 100 } });
++    assert.deepEqual(kept?.color, { hue: 30, saturation: 100, brightness: 100 }, '未传时必须原样保留磁盘上的值');
++  });
++
++  test('非法值 → 整体拒绝（宿主回 400；与读取侧 colorValid 同一套规则）', () => {
++    const bad: unknown[] = [
++      { hue: 0, saturation: 100 }, // 缺子键
++      { hue: 361, saturation: 100, brightness: 100 }, // 越界
++      'blue', // 非对象
++      null,
++    ];
++    for (const color of bad) {
++      assert.equal(saveOnce({ pets: PETS, color }), null, `${JSON.stringify(color)} 必须被拒绝`);
++    }
++  });
++});
+diff --git a/dsh-pet/src/host/config/constants.ts b/dsh-pet/src/host/config/constants.ts
+--- a/dsh-pet/src/host/config/constants.ts
++++ b/dsh-pet/src/host/config/constants.ts
+@@ -44,7 +44,7 @@
+ /**
+  * 「全局默认 + 种类可覆盖」的顶层字段白名单：这些是用户级成本 / 偏好 / 环境 / 节奏参数
+  * （chatMemoryRounds、两个模型、两个配图开关、对话动作联动开关与张数上限、eventsRefreshSec、
+- * physics、confineToScreen、font、animationWeights），
++ * physics、confineToScreen、font、color、animationWeights），
+  * 不是「这个种类长什么样」，所以用户层写一次应对所有条目生效；种类文件仍可在自己顶层覆盖。
+  * 人设是例外：实例级 pets[].whisperPrompt 优先，回落由消费端做（./persona 的 petPersona）。
+  */
+@@ -52,6 +52,7 @@
+   'physics',
+   'animationWeights',
+   'font',
++  'color',
+   'confineToScreen',
+   'voiceEnabled',
+   'voiceName',
+diff --git a/dsh-pet/src/host/config/save.ts b/dsh-pet/src/host/config/save.ts
+--- a/dsh-pet/src/host/config/save.ts
++++ b/dsh-pet/src/host/config/save.ts
+@@ -11,10 +11,10 @@
+ import { CORNER_SET, isValidPetId, PET_DISPLAY_SET } from './constants.ts';
+ import { isValidSizePercent } from '../../shared/pet-size.ts';
+ import type { ConfigPaths } from './constants.ts';
+-import { fontValid, modelSelectionValid, physicsValid, topFieldValid } from './validate.ts';
+-
+-/**
+- * 保存用户层（PUT /config）：接受 pets + 全局开关 + physics / font / 两个模型 / 对话参数。
++import { colorValid, fontValid, modelSelectionValid, physicsValid, topFieldValid } from './validate.ts';
++
++/**
++ * 保存用户层（PUT /config）：接受 pets + 全局开关 + physics / font / color / 两个模型 / 对话参数。
+  * 非白名单顶层字段（whisperPrompt、eventsRefreshSec、memes 等）从 existing 原样透传保留——
+  * 用户手动编辑的精调配置不会被设置页保存抹掉；白名单字段也只在请求体真的传了时才算白名单。
+  * 非法 → 返回 null，由路由回 200 + 失败实体。与读取分离：文件宠物永不回写。
+@@ -135,6 +135,11 @@
+   // 校验直接复用读取侧的 fontValid（family 白名单 / size 4~200 / followPet 布尔），读写同一份规则。
+   const fo = o.font;
+   if (fo !== undefined && !fontValid(fo)) return null;
++  // color（宠物颜色：色相 / 饱和度 / 亮度；设置页「颜色」卡写的就是它）：与 font 同一套语义——
++  // 传了就整段校验后进白名单，没传则走下面的透传保留。校验直接复用读取侧的 colorValid
++  // （唯一来源是 shared/color 的 isColorValid），读写同一份规则。
++  const co = o.color as Record<string, unknown> | undefined;
++  if (co !== undefined && !colorValid(co)) return null;
+   // whisperModel / chatModel（碎碎念 / 对话各自的服务商 + 模型；设置页两个下拉框写的就是它们）：
+   // 与 physics 同一套语义——传了就整段校验后进白名单，没传则走下面的透传保留。
+   // 落盘时归一化成 { provider, model } 两个 trim 过的字符串（请求体多带的键不写进用户层）。
+@@ -160,7 +165,7 @@
+     turn: Number(v.turn),
+     move: Number(v.move),
+   });
+-  // 白名单可编辑字段：pets 来自请求体，其余（四个全局开关 / physics / 两个模型 /
++  // 白名单可编辑字段：pets 来自请求体，其余（四个全局开关 / physics / font / color / 两个模型 /
+   // 对话历史条数）同样只在请求体真的传了时才写（未传则走下面的透传保留，不凭空造值）
+   const outConfig: { pets: unknown[]; [key: string]: unknown } = { pets: out };
+   if (ne !== undefined) outConfig.notificationsEnabled = ne;
+@@ -178,13 +183,22 @@
+   if (ph !== undefined) outConfig.physics = ph;
+   if (aw !== undefined) outConfig.animationWeights = cleanWeights(aw as Record<string, unknown>);
+   if (fo !== undefined) outConfig.font = fo;
++  // 颜色：落盘只留 hue / saturation / brightness 三个数字（请求体传 "120" 也存成 120），
++  // 与读取侧 colorValid 的 Number() 口径一致；多带的键不写进用户层。
++  if (co !== undefined) {
++    outConfig.color = {
++      hue: Number(co.hue),
++      saturation: Number(co.saturation),
++      brightness: Number(co.brightness),
++    };
++  }
+   if (wm !== undefined) outConfig.whisperModel = cleanModel(wm as Record<string, unknown>);
+   if (cm !== undefined) outConfig.chatModel = cleanModel(cm as Record<string, unknown>);
+   // 数值归一化落盘：请求体传 "9" 也存成 9（与读取侧 topFieldValid 的 Number() 口径一致）
+   if (cmr !== undefined) outConfig.chatMemoryRounds = Number(cmr);
+   if (cil !== undefined) outConfig.chatImageLimit = Number(cil);
+   // 透传保留：请求体未携带的顶层字段，从 existing（磁盘现有用户文件）原样带回——
+-  // 设置页只提交 pets(+全局开关+physics+模型+对话历史条数)，手改的 whisperPrompt/memes/... 借此保住。
++  // 设置页只提交 pets(+全局开关+physics+font+color+模型+对话历史条数)，手改的 whisperPrompt/memes/... 借此保住。
+   // 白名单字段只在「请求体传了」时才算白名单（已由上方写入）；未传时走这里透传磁盘旧值——
+   // 否则整包调用的调用方漏传一个字段，就会把用户既有设置悄悄抹成默认。
+   const bodyOwned = new Set(['pets']);
+@@ -203,6 +217,7 @@
+   if (ph !== undefined) bodyOwned.add('physics');
+   if (aw !== undefined) bodyOwned.add('animationWeights');
+   if (fo !== undefined) bodyOwned.add('font');
++  if (co !== undefined) bodyOwned.add('color');
+   if (wm !== undefined) bodyOwned.add('whisperModel');
+   if (cm !== undefined) bodyOwned.add('chatModel');
+   if (cmr !== undefined) bodyOwned.add('chatMemoryRounds');
+diff --git a/dsh-pet/src/host/config/validate.ts b/dsh-pet/src/host/config/validate.ts
+--- a/dsh-pet/src/host/config/validate.ts
++++ b/dsh-pet/src/host/config/validate.ts
+@@ -5,6 +5,7 @@
+  * 必须始终成立：校验规则与读取侧同一套，写回时不得放宽。
+  * @module dsh-pet/src/host/config/validate
+  */
++import { isColorValid } from '../../shared/color.ts';
+ import { FONT_SIZE_MAX, FONT_SIZE_MIN } from '../../shared/fonts.ts';
+ import { isKnownVoice } from '../voice/voices.ts';
+ import { FONT_FAMILY_SET } from './constants.ts';
+@@ -138,6 +139,14 @@
+   return typeof f.followPet === 'boolean';
+ }
+ 
++/** color 段校验：色相 / 饱和度 / 亮度三项都在区间内（规则唯一来源是 shared/color 的 isColorValid，
++ *  渲染侧 normalizeColor 与设置页校验共用同一份，读写两侧不各写一套）。
++ *  与 physics / font 同口径：整段校验——任一子键缺失/越界即整段非法（告警 + 取默认），
++ *  不做「缺子键逐个补默认」；对象字段一律整段替换。 */
++export function colorValid(value: unknown): boolean {
++  return isColorValid(value);
++}
++
+ /** whisperModel / chatModel 段校验：{ provider, model } 两个字符串，
+  *  要么都留空（= 跟随当前对话的模型）要么都非空——只填一半会拼出「用 A 家的模型名去问 B 家」
+  *  这种必然失败的组合，按非法处理（告警 + 取默认）。 */
+@@ -215,6 +224,9 @@
+       return physicsValid(value);
+     case 'font':
+       return fontValid(value);
++    case 'color':
++      // 宠物颜色（色相 / 饱和度 / 亮度，全局默认）：与 font 同口径整段校验
++      return colorValid(value);
+     case 'whisperModel':
+     case 'chatModel':
+       return modelSelectionValid(value);
+diff --git a/dsh-pet/src/shared/color.test.ts b/dsh-pet/src/shared/color.test.ts
+new file mode 100644
+--- /dev/null
++++ b/dsh-pet/src/shared/color.test.ts
+@@ -0,0 +1,102 @@
++/**
++ * 颜色模块单测：恒等判断、滤镜参数、掩膜矩阵与滤镜内容。
++ * 运行：node --experimental-strip-types src/shared/color.test.ts
++ */
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import {
++  ALPHA_FIX_FILTER_ID,
++  COLOR_FILTER_ID,
++  COLOR_MASK,
++  COLOR_RANGE,
++  DEFAULT_COLOR,
++  colorFilterContent,
++  colorFilterParams,
++  colorMaskGain,
++  colorMaskMatrix,
++  imageColorFilterOf,
++  isColorValid,
++  isDefaultColor,
++  normalizeColor,
++  petVideoFilterOf,
++} from './color.ts';
++
++test('DEFAULT_COLOR 是恒等变换', () => {
++  assert.deepEqual(DEFAULT_COLOR, { hue: 0, saturation: 100, brightness: 100 });
++  assert.equal(isDefaultColor(undefined), true);
++  assert.equal(isDefaultColor(DEFAULT_COLOR), true);
++  assert.equal(isDefaultColor({ hue: 0, saturation: 100, brightness: 100 }), true);
++});
++
++test('isDefaultColor：任一项变化即非默认', () => {
++  assert.equal(isDefaultColor({ hue: 1, saturation: 100, brightness: 100 }), false);
++  assert.equal(isDefaultColor({ hue: 0, saturation: 0, brightness: 100 }), false);
++  assert.equal(isDefaultColor({ hue: 0, saturation: 100, brightness: 90 }), false);
++});
++
++test('isColorValid：整段严格校验', () => {
++  assert.equal(isColorValid({ hue: 0, saturation: 100, brightness: 100 }), true);
++  assert.equal(isColorValid({ hue: 360, saturation: 200, brightness: 20 }), true);
++  assert.equal(isColorValid({ hue: 0, saturation: 100 }), false);
++  assert.equal(isColorValid({ hue: 361, saturation: 100, brightness: 100 }), false);
++  assert.equal(isColorValid({ hue: 0, saturation: 201, brightness: 100 }), false);
++  assert.equal(isColorValid({ hue: 0, saturation: 100, brightness: 19 }), false);
++  assert.equal(isColorValid(null), false);
++  assert.equal(isColorValid([]), false);
++});
++
++test('normalizeColor：缺失/越界各自回落默认', () => {
++  assert.deepEqual(normalizeColor(undefined), DEFAULT_COLOR);
++  assert.deepEqual(normalizeColor({ hue: 120 }), { hue: 120, saturation: 100, brightness: 100 });
++  assert.deepEqual(normalizeColor({ hue: 999, saturation: -5, brightness: 0 }), DEFAULT_COLOR);
++});
++
++test('colorFilterParams：转成 SVG 属性字符串', () => {
++  assert.deepEqual(colorFilterParams({ hue: 120, saturation: 150, brightness: 80 }), {
++    hueRotate: '120',
++    saturate: '1.5',
++    brightness: '0.8',
++  });
++  assert.deepEqual(colorFilterParams(undefined), { hueRotate: '0', saturate: '1', brightness: '1' });
++});
++
++test('掩膜矩阵与增益来自 COLOR_MASK', () => {
++  assert.equal(COLOR_MASK.offset, 0.22);
++  assert.equal(COLOR_MASK.gain, 10);
++  assert.equal(colorMaskMatrix(), '0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  -1 0 1 0 -0.22');
++  assert.equal(colorMaskGain(), '10');
++});
++
++test('petVideoFilterOf / imageColorFilterOf：默认空串，非默认引用颜色滤镜', () => {
++  assert.equal(petVideoFilterOf(undefined), '');
++  assert.equal(petVideoFilterOf(DEFAULT_COLOR), '');
++  assert.equal(petVideoFilterOf({ hue: 120, saturation: 100, brightness: 100 }), 'url(#' + COLOR_FILTER_ID + ')');
++  assert.equal(imageColorFilterOf(undefined), '');
++  assert.equal(imageColorFilterOf({ hue: 0, saturation: 0, brightness: 100 }), 'url(#' + COLOR_FILTER_ID + ')');
++});
++
++test('colorFilterContent：含 sRGB 无关的完整节点链、id 三件套与参数值', () => {
++  const content = colorFilterContent('dsh-test', { hue: 90, saturation: 120, brightness: 110 });
++  for (const part of [
++    'feComponentTransfer',
++    'feColorMatrix',
++    'feComposite',
++    'id="dsh-test-hue"',
++    'id="dsh-test-sat"',
++    'id="dsh-test-bright"',
++    'type="hueRotate" values="90"',
++    'type="saturate" values="1.2"',
++    'slope="1.1"',
++    'operator="arithmetic"',
++    '-1 0 1 0 -0.22',
++    'slope="10"',
++  ]) {
++    assert.ok(content.includes(part), '缺少片段: ' + part);
++  }
++});
++
++test('COLOR_RANGE 与校验边界一致', () => {
++  assert.deepEqual(COLOR_RANGE.hue, { min: 0, max: 360 });
++  assert.deepEqual(COLOR_RANGE.saturation, { min: 0, max: 200 });
++  assert.deepEqual(COLOR_RANGE.brightness, { min: 20, max: 200 });
++});
+diff --git a/dsh-pet/src/shared/color.ts b/dsh-pet/src/shared/color.ts
+new file mode 100644
+--- /dev/null
++++ b/dsh-pet/src/shared/color.ts
+@@ -0,0 +1,180 @@
++/**
++ * 宠物「头发 / 耳朵 / 尾巴」颜色：按颜色选择性换色，而不改动皮肤与服饰。
++ *
++ * 原理：用 SVG 滤镜先按「蓝毛特征」生成掩膜（B−R 越大越像头发/耳朵/尾巴的蓝），
++ * 只在该区域应用 hue-rotate / saturate / brightness；皮肤、眼睛、深色女仆装与白色围裙的
++ * B−R 都低于阈值，因此保持原色。阈值与增益是在内置素材上实测调出来的。
++ *
++ * 纯函数、无 DOM 依赖：浏览器半侧与桌面 Helper（shared-core 构建）共用同一份参数；
++ * DOM 注入与参数更新分别在 src/client/pet/color-filter.ts 与 desktop Helper 的 init.js 里。
++ *
++ * 默认颜色（0 / 100 / 100）是恒等变换，不生成滤镜串——画面与原始素材完全一致。
++ * @module dsh-pet/src/shared/color
++ */
++import type { ColorConfig } from './types.ts';
++
++/** 内置默认颜色：三项都是「不变」，渲染端看到它就不启用滤镜。 */
++export const DEFAULT_COLOR: ColorConfig = { hue: 0, saturation: 100, brightness: 100 };
++
++/** 三项的合法区间：宿主校验、设置页校验与渲染侧归一化共用同一份。 */
++export const COLOR_RANGE = {
++  hue: { min: 0, max: 360 },
++  saturation: { min: 0, max: 200 },
++  brightness: { min: 20, max: 200 },
++} as const;
++
++/** alpha 修正滤镜的 id：与 src/client/pet/css.ts、桌面 Helper 的 index.html 共用同一个 id。 */
++export const ALPHA_FIX_FILTER_ID = 'dsh-pet-alpha-fix';
++
++/** 颜色滤镜的 id：浏览器半侧注入的 SVG 与桌面 Helper 的 index.html 共用。 */
++export const COLOR_FILTER_ID = 'dsh-pet-color';
++
++/**
++ * 蓝毛掩膜参数（在 assets/logo.png 与视频帧的调色板上实测）：
++ * mask = clamp((B − R − offset) × gain)。蓝毛的 B−R 中位数约 0.30，深藏青服装约 0.13–0.21，
++ * 取 0.22 / 10 能把两者分开，同时保留头发阴影的渐变过渡。
++ */
++export const COLOR_MASK = { offset: 0.22, gain: 10 } as const;
++
++/** 读取一个子项并校验区间：非有限数或越界都返回 undefined（调用方回退默认值）。 */
++function ranged(value: unknown, min: number, max: number): number | undefined {
++  const n = Number(value);
++  return Number.isFinite(n) && n >= min && n <= max ? n : undefined;
++}
++
++/**
++ * 整段严格校验：三个子项都必须在且都在区间内才算合法。
++ *
++ * 与 physics / font 同口径——整段替换，缺一个子键即整段非法（宿主告警后取默认）。
++ *
++ * @param value - 待校验的配置值。
++ * @returns 是否为合法的颜色段。
++ */
++export function isColorValid(value: unknown): value is ColorConfig {
++  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
++  const c = value as Record<string, unknown>;
++  return (
++    ranged(c.hue, COLOR_RANGE.hue.min, COLOR_RANGE.hue.max) !== undefined &&
++    ranged(c.saturation, COLOR_RANGE.saturation.min, COLOR_RANGE.saturation.max) !== undefined &&
++    ranged(c.brightness, COLOR_RANGE.brightness.min, COLOR_RANGE.brightness.max) !== undefined
++  );
++}
++
++/**
++ * 宽松归一化：渲染端用，任何缺失或越界的子项各自回落到默认值。
++ *
++ * @param value - 成品配置里的 color 段（可能 undefined）。
++ * @returns 可直接用于拼滤镜的颜色对象。
++ */
++export function normalizeColor(value: unknown): ColorConfig {
++  const c = value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
++  return {
++    hue: ranged(c.hue, COLOR_RANGE.hue.min, COLOR_RANGE.hue.max) ?? DEFAULT_COLOR.hue,
++    saturation: ranged(c.saturation, COLOR_RANGE.saturation.min, COLOR_RANGE.saturation.max) ?? DEFAULT_COLOR.saturation,
++    brightness: ranged(c.brightness, COLOR_RANGE.brightness.min, COLOR_RANGE.brightness.max) ?? DEFAULT_COLOR.brightness,
++  };
++}
++
++/**
++ * 是否等于默认颜色（恒等变换）。
++ *
++ * @param value - 成品配置里的 color 段（可能 undefined）。
++ * @returns true = 三项都是「不变」，渲染端不应启用滤镜。
++ */
++export function isDefaultColor(value: unknown): boolean {
++  const c = normalizeColor(value);
++  return c.hue === 0 && c.saturation === 100 && c.brightness === 100;
++}
++
++/** 滤镜参数：直接写进 SVG 节点的字符串值（hueRotate 角度 / saturate 倍数 / brightness 倍数）。 */
++export interface ColorFilterParams {
++  /** feColorMatrix type="hueRotate" 的 values（度）。 */
++  hueRotate: string;
++  /** feColorMatrix type="saturate" 的 values（倍数，1 = 不变）。 */
++  saturate: string;
++  /** feFuncR/G/B 的 slope（倍数，1 = 不变）。 */
++  brightness: string;
++}
++
++/**
++ * 把颜色配置翻译成 SVG 滤镜参数（纯字符串，供 DOM 更新用）。
++ *
++ * @param value - 成品配置里的 color 段（可能 undefined）。
++ * @returns 三个可直接 setAttribute 的值。
++ */
++export function colorFilterParams(value: unknown): ColorFilterParams {
++  const c = normalizeColor(value);
++  return {
++    hueRotate: String(c.hue),
++    saturate: String(c.saturation / 100),
++    brightness: String(c.brightness / 100),
++  };
++}
++
++/** 掩膜矩阵：RGB 清零，alpha = −R + B − offset（feColorMatrix 的 20 个值，行序 R/G/B/A）。 */
++export function colorMaskMatrix(): string {
++  return '0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  -1 0 1 0 ' + String(-COLOR_MASK.offset);
++}
++
++/** 掩膜增益：feFuncA 的 slope。 */
++export function colorMaskGain(): string {
++  return String(COLOR_MASK.gain);
++}
++
++/**
++ * 一段完整 SVG 滤镜的 innerHTML（不含外层 `<filter>` 的属性）。
++ *
++ * 供设置页预览与浏览器半侧注入：`id` 决定子节点 id（`${id}-hue` / `${id}-sat` / `${id}-bright`），
++ * 更新参数时按这三组 id 直接 setAttribute。
++ *
++ * @param id - filter 元素 id（子节点 id 以它加后缀）。
++ * @param value - 颜色配置；默认色时写入恒等参数（画面不变）。
++ * @returns `<filter>` 内部的 SVG 字符串。
++ */
++export function colorFilterContent(id: string, value: unknown): string {
++  const p = colorFilterParams(value);
++  const br = p.brightness;
++  return (
++    '<feComponentTransfer in="SourceGraphic" result="fixed">' +
++    '<feFuncA type="linear" slope="1" intercept="-0.0039215686"/>' +
++    '</feComponentTransfer>' +
++    '<feColorMatrix id="' + id + '-hue" in="fixed" type="hueRotate" values="' + p.hueRotate + '" result="hue"/>' +
++    '<feColorMatrix id="' + id + '-sat" in="hue" type="saturate" values="' + p.saturate + '" result="tint"/>' +
++    '<feComponentTransfer id="' + id + '-bright" in="tint" result="tintBright">' +
++    '<feFuncR type="linear" slope="' + br + '"/>' +
++    '<feFuncG type="linear" slope="' + br + '"/>' +
++    '<feFuncB type="linear" slope="' + br + '"/>' +
++    '</feComponentTransfer>' +
++    '<feColorMatrix in="fixed" type="matrix" values="' + colorMaskMatrix() + '" result="maskRaw"/>' +
++    '<feComponentTransfer in="maskRaw" result="mask">' +
++    '<feFuncA type="linear" slope="' + colorMaskGain() + '" intercept="0"/>' +
++    '</feComponentTransfer>' +
++    '<feComponentTransfer in="mask" result="maskInv">' +
++    '<feFuncA type="linear" slope="-1" intercept="1"/>' +
++    '</feComponentTransfer>' +
++    '<feComposite in="fixed" in2="maskInv" operator="in" result="base"/>' +
++    '<feComposite in="tintBright" in2="mask" operator="in" result="colored"/>' +
++    '<feComposite in="base" in2="colored" operator="arithmetic" k1="0" k2="1" k3="1" k4="0"/>'
++  );
++}
++
++/**
++ * 宠物视频元素的 filter 值：默认色返回空串（保留样式表里的 alpha 修正），
++ * 否则只引用颜色滤镜——颜色滤镜内部已经做了 alpha 修正，不能再叠一次。
++ *
++ * @param value - 成品配置里的 color 段（可能 undefined）。
++ * @returns 可直接写进 `style.filter` 的串；默认色返回 `''`。
++ */
++export function petVideoFilterOf(value: unknown): string {
++  return isDefaultColor(value) ? '' : 'url(#' + COLOR_FILTER_ID + ')';
++}
++
++/**
++ * 预览图片的 filter 值：与视频同一套颜色滤镜（图片不需要外面的 alpha 修正）。
++ *
++ * @param value - 成品配置里的 color 段（可能 undefined）。
++ * @returns 可直接写进 `style.filter` 的串；默认色返回 `''`。
++ */
++export function imageColorFilterOf(value: unknown): string {
++  return isDefaultColor(value) ? '' : 'url(#' + COLOR_FILTER_ID + ')';
++}
+diff --git a/dsh-pet/src/shared/config.ts b/dsh-pet/src/shared/config.ts
+--- a/dsh-pet/src/shared/config.ts
++++ b/dsh-pet/src/shared/config.ts
+@@ -5,7 +5,7 @@
+  * 条目级字段必须吹进每只实例：多实例共享所属条目的同一份值。
+  * @module dsh-pet/src/shared/config
+  */
+-import type { Animations, FontConfig, ModelSelection, Pet, PetDisplay, PhysicsParams, Weights } from './types.ts';
++import type { Animations, ColorConfig, FontConfig, ModelSelection, Pet, PetDisplay, PhysicsParams, Weights } from './types.ts';
+ 
+ /** 显示位置白名单。 */
+ export const PET_DISPLAYS: PetDisplay[] = ['web', 'desktop', 'both', 'none'];
+@@ -31,6 +31,7 @@
+         eventsRefreshSec: conf.eventsRefreshSec as Record<string, number> | undefined,
+         physics: conf.physics as PhysicsParams | undefined,
+         font: conf.font as FontConfig | undefined,
++        color: conf.color as ColorConfig | undefined,
+         confineToScreen: conf.confineToScreen as boolean | undefined,
+         workStatusTexts: conf.workStatusTexts as string[][] | undefined,
+         // 睡觉文案：渲染端要能「睡着时点对话/碎碎念就弹拒绝台词」，所以必须在拍平时带出来
+diff --git a/dsh-pet/src/shared/index.ts b/dsh-pet/src/shared/index.ts
+--- a/dsh-pet/src/shared/index.ts
++++ b/dsh-pet/src/shared/index.ts
+@@ -15,6 +15,7 @@
+ export * from './balance/index.ts';
+ export * from './whisper.ts';
+ export * from './config.ts';
++export * from './color.ts';
+ export * from './fonts.ts';
+ export * from './notify.ts';
+ export * from './menu.ts';
+diff --git a/dsh-pet/src/shared/types.ts b/dsh-pet/src/shared/types.ts
+--- a/dsh-pet/src/shared/types.ts
++++ b/dsh-pet/src/shared/types.ts
+@@ -139,6 +139,9 @@
+   chatModel?: ModelSelection;
+   /** 全局默认：字体（种类 / 字号 / 是否随宠物大小缩放） */
+   font?: FontConfig;
++  /** 全局默认：宠物本体的颜色滤镜（色相 / 饱和度 / 亮度）。
++   *  条目级一份、多实例共享；默认值见 shared/color.ts 的 DEFAULT_COLOR（三项都为「不变」）。 */
++  color?: ColorConfig;
+   /** 条目级：表情包清单（名称 → 给模型看的描述），合并器吹进每只实例、多实例共享。
+    *  顺序即配置书写顺序，也就是 chatImageLimit 截取「前 N 张」的依据。 */
+   memes?: Record<string, string>;
+@@ -204,6 +207,19 @@
+   followPet: boolean;
+ }
+ 
++/** config.jsonc 的 color 段：宠物本体的颜色滤镜（全局一份，所有宠物共用）。
++ *  默认值 = shared/color.ts 的 DEFAULT_COLOR（0 / 100 / 100，即不变色）。
++ *  整段替换（与 physics / font 同）：写了就整段用自己的，缺的子键不会从内置默认补回来——
++ *  手改时必须三个子键写全，否则整段非法 → 告警并取默认。 */
++export interface ColorConfig {
++  /** 色相旋转角度（度，0–360）：0 = 原色；CSS hue-rotate，蓝发会随角度转成粉 / 绿 / 金 / 紫等。 */
++  hue: number;
++  /** 饱和度百分比（0–200）：100 = 不变，0 = 完全灰度。 */
++  saturation: number;
++  /** 亮度百分比（20–200）：100 = 不变，越小越暗。 */
++  brightness: number;
++}
++
+ /** config.jsonc 全集——运行时直接使用。 */
+ export interface ClientConfig {
+   /** 系统通知总开关：true = 对话完成 / 生成失败 / 输出截断 / 权限申请 / 用户选择时弹出通知；缺失即配置错误 */
+@@ -230,6 +246,8 @@
+   animationWeights: Weights;
+   /** 拖拽抛掷物理参数（全局，所有宠物共用；合并器已填默认） */
+   physics: PhysicsParams;
++  /** 宠物本体颜色滤镜（全局，所有宠物共用；合并器已填默认） */
++  color: ColorConfig;
+   /** 碎碎念用的服务商 + 模型（条目级；两者都为空 = 跟随当前对话的模型） */
+   whisperModel: ModelSelection;
+   /** 对话用的服务商 + 模型（条目级；两者都为空 = 跟随当前对话的模型） */

@@ -1,0 +1,10 @@
+# 社区目录条目（仅参考，不建议直接提交：本仓库是 monorepo，根目录没有 package.json）
+
+```yaml
+url: https://github.com/PC2005-cloud/dsh-pet
+name: PC2005-cloud/dsh-pet
+category: fun
+description:
+  en: 'DSH desktop pet: install in one command and get a transparent animated pet that supports multiple instances, per-pet size/position, DIY assets, and now selective hair/ear/tail coloring (hue/saturation/brightness with 8 presets and live preview) while the skin and outfit keep their original colors. No build step for users.'
+  zh: 'DSH 桌面宠物：一行命令装好即用的透明动画小桌宠，支持多开、大小位置配置与 DIY 素材；新增「桌宠颜色」，只换头发/耳朵/尾巴的颜色（色相/饱和度/亮度 + 8 个预设 + 实时预览），皮肤与服饰保持原色。'
+```

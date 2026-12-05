@@ -1,0 +1,937 @@
+diff --git a/dsh-pet/lib/client.js b/dsh-pet/lib/client.js
+--- a/dsh-pet/lib/client.js
++++ b/dsh-pet/lib/client.js
+@@ -31,6 +31,73 @@
+ const ANIMATION_EXT = ".webm";
+ 
+ //#endregion
++//#region src/shared/color.ts
++const DEFAULT_COLOR = {
++	hue: 0,
++	saturation: 100,
++	brightness: 100
++};
++const COLOR_RANGE = {
++	hue: { min: 0, max: 360 },
++	saturation: { min: 0, max: 200 },
++	brightness: { min: 20, max: 200 }
++};
++const ALPHA_FIX_FILTER_ID = "dsh-pet-alpha-fix";
++const COLOR_FILTER_ID = "dsh-pet-color";
++/** 蓝毛掩膜参数：mask = clamp((B - R - offset) * gain)。蓝毛 B-R 中位数约 0.30，深藏青服装约 0.13-0.21。 */
++const COLOR_MASK = {
++	offset: 0.22,
++	gain: 10
++};
++function ranged(value, min, max) {
++	const n = Number(value);
++	return Number.isFinite(n) && n >= min && n <= max ? n : void 0;
++}
++function isColorValid(value) {
++	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
++	const c = value;
++	return ranged(c.hue, COLOR_RANGE.hue.min, COLOR_RANGE.hue.max) !== void 0 && ranged(c.saturation, COLOR_RANGE.saturation.min, COLOR_RANGE.saturation.max) !== void 0 && ranged(c.brightness, COLOR_RANGE.brightness.min, COLOR_RANGE.brightness.max) !== void 0;
++}
++function normalizeColor(value) {
++	const c = value && typeof value === "object" && !Array.isArray(value) ? value : {};
++	return {
++		hue: ranged(c.hue, COLOR_RANGE.hue.min, COLOR_RANGE.hue.max) ?? DEFAULT_COLOR.hue,
++		saturation: ranged(c.saturation, COLOR_RANGE.saturation.min, COLOR_RANGE.saturation.max) ?? DEFAULT_COLOR.saturation,
++		brightness: ranged(c.brightness, COLOR_RANGE.brightness.min, COLOR_RANGE.brightness.max) ?? DEFAULT_COLOR.brightness
++	};
++}
++function isDefaultColor(value) {
++	const c = normalizeColor(value);
++	return c.hue === 0 && c.saturation === 100 && c.brightness === 100;
++}
++function colorFilterParams(value) {
++	const c = normalizeColor(value);
++	return {
++		hueRotate: String(c.hue),
++		saturate: String(c.saturation / 100),
++		brightness: String(c.brightness / 100)
++	};
++}
++function colorMaskMatrix() {
++	return "0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  -1 0 1 0 " + String(-COLOR_MASK.offset);
++}
++function colorMaskGain() {
++	return String(COLOR_MASK.gain);
++}
++function colorFilterContent(id, value) {
++	const p = colorFilterParams(value);
++	const br = p.brightness;
++	return "<feComponentTransfer in=\"SourceGraphic\" result=\"fixed\"><feFuncA type=\"linear\" slope=\"1\" intercept=\"-0.0039215686\"/></feComponentTransfer>" + "<feColorMatrix id=\"" + id + "-hue\" in=\"fixed\" type=\"hueRotate\" values=\"" + p.hueRotate + "\" result=\"hue\"/>" + "<feColorMatrix id=\"" + id + "-sat\" in=\"hue\" type=\"saturate\" values=\"" + p.saturate + "\" result=\"tint\"/>" + "<feComponentTransfer id=\"" + id + "-bright\" in=\"tint\" result=\"tintBright\"><feFuncR type=\"linear\" slope=\"" + br + "\"/><feFuncG type=\"linear\" slope=\"" + br + "\"/><feFuncB type=\"linear\" slope=\"" + br + "\"/></feComponentTransfer>" + "<feColorMatrix in=\"fixed\" type=\"matrix\" values=\"" + colorMaskMatrix() + "\" result=\"maskRaw\"/>" + "<feComponentTransfer in=\"maskRaw\" result=\"mask\"><feFuncA type=\"linear\" slope=\"" + colorMaskGain() + "\" intercept=\"0\"/></feComponentTransfer>" + "<feComponentTransfer in=\"mask\" result=\"maskInv\"><feFuncA type=\"linear\" slope=\"-1\" intercept=\"1\"/></feComponentTransfer>" + "<feComposite in=\"fixed\" in2=\"maskInv\" operator=\"in\" result=\"base\"/>" + "<feComposite in=\"tintBright\" in2=\"mask\" operator=\"in\" result=\"colored\"/>" + "<feComposite in=\"base\" in2=\"colored\" operator=\"arithmetic\" k1=\"0\" k2=\"1\" k3=\"1\" k4=\"0\"/>";
++}
++function petVideoFilterOf(value) {
++	return isDefaultColor(value) ? "" : "url(#" + COLOR_FILTER_ID + ")";
++}
++function imageColorFilterOf(value) {
++	return isDefaultColor(value) ? "" : "url(#" + COLOR_FILTER_ID + ")";
++}
++
++//#endregion
++
+ //#region src/shared/hotkey.ts
+ function isTypingTarget(target) {
+ 	const el$1 = target;
+@@ -611,6 +678,64 @@
+ }
+ 
+ //#endregion
++//#region src/client/pet/color-filter.ts
++const COLOR_FILTER_CONTAINER_ATTR = "data-dsh-pet-color-filter";
++const COLOR_PRESET_ID_PREFIX = COLOR_FILTER_ID + "-preset-";
++const createdPresets = new Set();
++function ensureColorFilterContainer() {
++	const existing = document.querySelector("svg[" + COLOR_FILTER_CONTAINER_ATTR + "]");
++	if (existing instanceof SVGSVGElement) return existing;
++	const NS = "http://www.w3.org/2000/svg";
++	const svg = document.createElementNS(NS, "svg");
++	svg.setAttribute(COLOR_FILTER_CONTAINER_ATTR, "");
++	svg.setAttribute("width", "0");
++	svg.setAttribute("height", "0");
++	svg.setAttribute("aria-hidden", "true");
++	svg.style.position = "absolute";
++	const defs = document.createElementNS(NS, "defs");
++	svg.appendChild(defs);
++	document.body.appendChild(svg);
++	return svg;
++}
++function ensureColorFilterDefinition(id, value) {
++	if (document.getElementById(id)) return;
++	const svg = ensureColorFilterContainer();
++	const defs = svg.querySelector("defs");
++	if (!(defs instanceof SVGDefsElement)) return;
++	const NS = "http://www.w3.org/2000/svg";
++	const filter = document.createElementNS(NS, "filter");
++	filter.setAttribute("id", id);
++	filter.setAttribute("color-interpolation-filters", "sRGB");
++	filter.setAttribute("x", "-10%");
++	filter.setAttribute("y", "-10%");
++	filter.setAttribute("width", "120%");
++	filter.setAttribute("height", "120%");
++	filter.innerHTML = colorFilterContent(id, value);
++	defs.appendChild(filter);
++}
++function ensureColorFilter(value) {
++	if (typeof document === "undefined") return;
++	ensureColorFilterDefinition(COLOR_FILTER_ID, value);
++	const params = colorFilterParams(value);
++	const hue = document.getElementById(COLOR_FILTER_ID + "-hue");
++	if (hue) hue.setAttribute("values", params.hueRotate);
++	const sat = document.getElementById(COLOR_FILTER_ID + "-sat");
++	if (sat) sat.setAttribute("values", params.saturate);
++	const bright = document.getElementById(COLOR_FILTER_ID + "-bright");
++	if (bright) for (const fn of Array.from(bright.children)) fn.setAttribute("slope", params.brightness);
++}
++function presetFilterUrl(index, value) {
++	if (typeof document === "undefined") return "";
++	const id = COLOR_PRESET_ID_PREFIX + index;
++	if (!createdPresets.has(id)) {
++		ensureColorFilterDefinition(id, value);
++		createdPresets.add(id);
++	}
++	return "url(#" + id + ")";
++}
++
++//#endregion
++
+ //#region src/shared/physics/constants.ts
+ const SPRING_K = 200;
+ const SPRING_C = 30;
+@@ -1072,11 +1197,13 @@
+ 					children: [
+ 						h("video", Object.assign({}, VIDEO_PROPS, {
+ 							ref: props.videoARef,
+-							className: "dsh-pet-video is-front"
++							className: "dsh-pet-video is-front",
++							...(props.videoFilter === "" ? {} : { style: { filter: props.videoFilter } })
+ 						})),
+ 						h("video", Object.assign({}, VIDEO_PROPS, {
+ 							ref: props.videoBRef,
+-							className: "dsh-pet-video"
++							className: "dsh-pet-video",
++							...(props.videoFilter === "" ? {} : { style: { filter: props.videoFilter } })
+ 						})),
+ 						h("div", {
+ 							className: "dsh-pet-hit",
+@@ -3604,6 +3731,28 @@
+ 	".dsh-pet-cfg__avatarPick:hover .dsh-pet-cfg__avatarMask,.dsh-pet-cfg__avatarPick:focus-within .dsh-pet-cfg__avatarMask,.dsh-pet-cfg__avatarMask.is-busy{opacity:1}",
+ 	".dsh-pet-cfg__file{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;font-size:0}",
+ 	"@container (max-width:400px){.dsh-pet-cfg__topRow{grid-template-columns:minmax(0,1fr)}.dsh-pet-cfg__avatarCol{width:72px}.dsh-pet-cfg__avatarImg{height:72px;min-height:0}}",
++
++	// 颜色卡：左列实时预览，右列预设色板 + 三个滑杆 + 恢复原色。
++	// 预览与色板共用一张透明背景的角色图：object-fit:contain 保住整只角色的比例，不裁掉耳朵 / 尾巴尖；
++	// 预览不再画 v1 那个 72px 的方形底与边框（会在透明背景上切出一个突兀的方块）。
++	// 颜色只取 token：色板底色用 bg-layer-1、选中框用 state-business-primary，深浅色主题都不写死。
++	".dsh-pet-cfg__colorRow{display:flex;flex-wrap:wrap;gap:14px 18px;align-items:flex-start}",
++	".dsh-pet-cfg__colorPreview{display:flex;flex-direction:column;align-items:center;gap:4px;flex:none}",
++	".dsh-pet-cfg__colorPreviewImg{display:block;width:120px;height:120px;object-fit:contain}",
++	".dsh-pet-cfg__colorPanel{display:flex;flex-direction:column;gap:10px;flex:1 1 260px;min-width:0}",
++	".dsh-pet-cfg__swatches{display:flex;flex-wrap:wrap;align-items:center;gap:8px}",
++	".dsh-pet-cfg__swatch{display:inline-flex;align-items:center;justify-content:center;flex:none;width:44px;height:44px;padding:0;overflow:hidden;border:1px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-layer-1);cursor:pointer;outline:none}",
++	".dsh-pet-cfg__swatch:hover:not(:disabled){border-color:var(--dsw-alias-state-business-primary)}",
++	".dsh-pet-cfg__swatch:focus-visible{box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary))}",
++	".dsh-pet-cfg__swatch.is-active{border-color:var(--dsw-alias-state-business-primary);box-shadow:0 0 0 2px var(--dsw-alias-state-business-primary)}",
++	".dsh-pet-cfg__swatch:disabled{opacity:.5;cursor:default}",
++	".dsh-pet-cfg__swatchImg{display:block;width:100%;height:100%;object-fit:contain}",
++	".dsh-pet-cfg__rangeRow{display:flex;flex-direction:column;gap:4px}",
++	".dsh-pet-cfg__rangeHead{display:flex;align-items:center;gap:8px}",
++	".dsh-pet-cfg__range{width:100%;margin:0;accent-color:var(--dsw-alias-state-business-primary);cursor:pointer}",
++	".dsh-pet-cfg__range:disabled{cursor:default}",
++	".dsh-pet-cfg__rangeVal{margin-left:auto;min-width:44px;font-size:12px;font-variant-numeric:tabular-nums;text-align:right;color:var(--dsw-alias-label-secondary)}",
++	".dsh-pet-cfg__colorActions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}",
+ 	".dsh-pet-cfg__inp{box-sizing:border-box;width:100%;min-height:28px;padding:4px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;outline:none}",
+ 	".dsh-pet-cfg__inp:focus{border-color:var(--dsw-alias-state-business-primary)}",
+ 	".dsh-pet-cfg__inp:disabled{color:var(--dsw-alias-label-tertiary);cursor:default}",
+@@ -3927,6 +4076,10 @@
+ 		...DEFAULT_FONT,
+ 		...main.font
+ 	};
++	if (main.color && typeof main.color === "object") patch.color = {
++		...DEFAULT_COLOR,
++		...main.color
++	};
+ 	const weights = parseWeights(main.animationWeights);
+ 	if (weights) patch.animationWeights = weights;
+ 	const whisperModel = readModel(main.whisperModel);
+@@ -3984,6 +4137,7 @@
+ 		chatMemoryRounds: fields.chatMemoryRounds,
+ 		chatImageLimit: fields.chatImageLimit,
+ 		font: fields.font,
++		color: fields.color,
+ 		animationWeights: fields.animationWeights
+ 	};
+ }
+@@ -4168,6 +4322,7 @@
+ 	if (!Number.isFinite(values.chatMemory) || values.chatMemory < 0) return "invalidChatMemory";
+ 	if (!Number.isFinite(values.chatImageLimit) || values.chatImageLimit < 0) return "invalidChatImageLimit";
+ 	if (!fontValid(values.font)) return "invalidFont";
++	if (!isColorValid(values.color)) return "invalidColor";
+ 	return null;
+ }
+ 
+@@ -4185,7 +4340,8 @@
+ 			chatModel: fields.chatModel,
+ 			chatMemory: fields.chatMemoryRounds,
+ 			chatImageLimit: fields.chatImageLimit,
+-			font: fields.font
++			font: fields.font,
++			color: fields.color
+ 		});
+ 		if (invalid !== null) {
+ 			setMsg({
+@@ -4674,6 +4830,150 @@
+ }
+ 
+ //#endregion
++//#region src/client/settings/color-card.ts
++/** 一个预设色板：文案键 + 该预设的三项值。预设顺序即色板顺序，第一个是原色（= 默认值），最后一个是灰度。 */
++const COLOR_PRESETS = [
++	{ labelKey: "colorPresetOriginal", color: { ...DEFAULT_COLOR } },
++	{ labelKey: "colorPresetSakura", color: { hue: 120, saturation: 100, brightness: 100 } },
++	{ labelKey: "colorPresetMint", color: { hue: 270, saturation: 100, brightness: 100 } },
++	{ labelKey: "colorPresetAmber", color: { hue: 195, saturation: 100, brightness: 100 } },
++	{ labelKey: "colorPresetViolet", color: { hue: 60, saturation: 100, brightness: 100 } },
++	{ labelKey: "colorPresetCoral", color: { hue: 150, saturation: 100, brightness: 100 } },
++	{ labelKey: "colorPresetIce", color: { hue: 330, saturation: 100, brightness: 100 } },
++	{ labelKey: "colorPresetMono", color: { hue: 0, saturation: 0, brightness: 100 } }
++];
++/** 预览与色板共用的角色图（透明背景，走宿主 /pic/<file> 路由）。 */
++const PREVIEW_SRC = ROUTE_PATH + "/pic/color-preview.png";
++/** 三项完全相等才算选中该预设（不做近似，预设本身就是精确值）。 */
++const sameColor = (a, b) => a.hue === b.hue && a.saturation === b.saturation && a.brightness === b.brightness;
++function makeColorCard(rt) {
++	const { h, t } = rt;
++	const { cardHead, q } = makeUiKit({
++		h,
++		t
++	});
++	return function ColorCard(props) {
++		const { busy, color } = props;
++		// 主滤镜定义与参数跟随当前颜色：幂等，默认色也调（写入恒等参数，画面不变）。
++		ensureColorFilter(color);
++		/** 滑杆回调：按字段逐个写，避免用计算属性拼出宽类型。 */
++		const commitRange = (key, value) => {
++			if (key === "hue") props.onChange({ hue: value });
++			else if (key === "saturation") props.onChange({ saturation: value });
++			else props.onChange({ brightness: value });
++		};
++		/** 一个滑杆：上方是「标签 + 问号 + 当前值」，下方是 range 本体。 */
++		const rangeRow = (labelKey, hintKey, key, unit) => {
++			const range = COLOR_RANGE[key];
++			return h("div", {
++				className: "dsh-pet-cfg__rangeRow",
++				children: [h("div", {
++					key: "head",
++					className: "dsh-pet-cfg__rangeHead",
++					children: [h("span", {
++						key: "label",
++						className: "dsh-pet-cfg__flabel",
++						children: [t(labelKey), q(t(hintKey))]
++					}), h("span", {
++						key: "val",
++						className: "dsh-pet-cfg__rangeVal",
++						children: String(color[key]) + unit
++					})]
++				}), h("input", {
++					key: "range",
++					type: "range",
++					className: "dsh-pet-cfg__range",
++					min: String(range.min),
++					max: String(range.max),
++					step: "1",
++					value: color[key],
++					disabled: busy,
++					"aria-label": t(labelKey),
++					onChange: (e) => commitRange(key, Number(e.target.value))
++				})]
++			});
++		};
++		return h("div", {
++			className: "dsh-pet-cfg__card",
++			children: [cardHead(t("colorTitle"), t("colorHint")), h("div", {
++				className: "dsh-pet-cfg__colorRow",
++				children: [
++					// 左列：预览图。只引用颜色滤镜（图片不需要视频那层 alpha 修正）。
++					h("div", {
++						key: "preview",
++						className: "dsh-pet-cfg__colorPreview",
++						children: [h("span", {
++							key: "label",
++							className: "dsh-pet-cfg__flabel",
++							children: t("colorPreview")
++						}), h("img", {
++							key: "img",
++							className: "dsh-pet-cfg__colorPreviewImg",
++							src: PREVIEW_SRC,
++							alt: t("colorPreview"),
++							style: { filter: imageColorFilterOf(color) },
++							draggable: false
++						})]
++					}),
++					// 右列：预设色板、三个滑杆与恢复按钮。
++					h("div", {
++						key: "panel",
++						className: "dsh-pet-cfg__colorPanel",
++						children: [h("div", {
++							key: "preset",
++							className: "dsh-pet-cfg__field",
++							children: [h("span", {
++								key: "label",
++								className: "dsh-pet-cfg__flabel",
++								children: t("colorPreset")
++							}), h("div", {
++								key: "swatches",
++								className: "dsh-pet-cfg__swatches",
++								children: COLOR_PRESETS.map((preset, index) => {
++									const active = sameColor(color, preset.color);
++									return h("button", {
++										key: preset.labelKey,
++										type: "button",
++										className: "dsh-pet-cfg__swatch" + (active ? " is-active" : ""),
++										title: t(preset.labelKey),
++										"aria-label": t(preset.labelKey),
++										"aria-pressed": active,
++										disabled: busy,
++										onClick: () => props.onChange({ ...preset.color }),
++										children: h("img", {
++											key: "img",
++											className: "dsh-pet-cfg__swatchImg",
++											src: PREVIEW_SRC,
++											alt: "",
++											"aria-hidden": "true",
++											draggable: false,
++											style: { filter: presetFilterUrl(index, preset.color) }
++										})
++									});
++								})
++							})]
++						}), rangeRow("colorHue", "colorHueHint", "hue", "°"), rangeRow("colorSaturation", "colorSaturationHint", "saturation", "%"), rangeRow("colorBrightness", "colorBrightnessHint", "brightness", "%"), h("div", {
++							key: "actions",
++							className: "dsh-pet-cfg__colorActions",
++							children: h("button", {
++								key: "reset",
++								type: "button",
++								className: "dsh-pet-cfg__btn is-sm",
++								disabled: busy,
++								onClick: () => props.onChange({ ...DEFAULT_COLOR }),
++								children: t("colorReset")
++							})
++						})]
++					})
++				]
++			})]
++		});
++	};
++}
++
++//#endregion
++
++
+ //#region src/client/settings/load-status.ts
+ function makeLoadStatus(rt) {
+ 	const { h, t } = rt;
+@@ -5402,6 +5702,7 @@
+ }
+ 
+ //#endregion
++
+ //#region src/shared/config.ts
+ const PET_DISPLAYS = [
+ 	"web",
+@@ -5421,6 +5722,7 @@
+ 			eventsRefreshSec: conf.eventsRefreshSec,
+ 			physics: conf.physics,
+ 			font: conf.font,
++			color: conf.color,
+ 			confineToScreen: conf.confineToScreen,
+ 			workStatusTexts: conf.workStatusTexts,
+ 			sleepStartTexts: conf.sleepStartTexts,
+@@ -6781,6 +7083,26 @@
+ 	"font.simsun": "SimSun",
+ 	"font.comic": "Comic Sans MS",
+ 	"font.system": "Systemstandard",
++	colorTitle: "Pet-Farbe",
++	colorHint: "Färbt nur Haare, Ohren und Schwanz ein: Aus dem blauen Fell wird eine Maske erzeugt, Haut, Augen und Dienstmädchen-Outfit behalten also ihre Originalfarbe. Die Vorschau ändert sich beim Ziehen; das Pet ändert sich nach „Speichern\" (im Desktop-Modus wird das Pet-Fenster einmal neu gestartet).",
++	colorPreview: "Haarfarben-Vorschau",
++	colorPreset: "Voreinstellungen",
++	colorReset: "Originalfarbe wiederherstellen",
++	colorHue: "Farbton",
++	colorHueHint: "0–360 Grad: Farbton-Drehung für Haare, Ohren und Schwanz; 0 = Original. Haut und Outfit bleiben unverändert.",
++	colorSaturation: "Sättigung",
++	colorSaturationHint: "0–200 %: 100 % = unverändert, 0 = Haare vollständig grau (nur Haare, Ohren und Schwanz).",
++	colorBrightness: "Helligkeit",
++	colorBrightnessHint: "20–200 %: 100 % = unverändert, kleiner = dunkler (nur Haare, Ohren und Schwanz).",
++	colorPresetOriginal: "Original",
++	colorPresetSakura: "Sakura",
++	colorPresetMint: "Minze",
++	colorPresetAmber: "Bernstein",
++	colorPresetViolet: "Violett",
++	colorPresetCoral: "Koralle",
++	colorPresetIce: "Eisblau",
++	colorPresetMono: "Graustufen",
++	invalidColor: "Ungültige Farbe: Farbton 0–360, Sättigung 0–200, Helligkeit 20–200.",
+ 	modelTitle: "Chat & Modelle",
+ 	modelHint: "Welches Modell Flüstern und Chat jeweils nutzen und wie viel Verlauf jeder Chat-Aufruf mitführt. „Aktueller Konversation folgen\" = das Modell, das Ihre aktuelle Konversation verwendet (Standard). Globaler Standard: gilt für alle Pets, ein Pet-Pack kann ihn in seiner Art-Datei überschreiben. Die Optionen stammen aus derselben Quelle wie die Modellauswahl von DSH und werden vom Host live geliefert.",
+ 	modelFollow: "Aktueller Konversation folgen",
+@@ -7004,6 +7326,26 @@
+ 	"font.simsun": "SimSun",
+ 	"font.comic": "Comic Sans MS",
+ 	"font.system": "System default",
++	colorTitle: "Color",
++	colorHint: "Recolor only the hair, ears and tail: a mask is built from the blue fur, so skin, eyes and the maid outfit keep their original colors. The preview updates as you drag; the pet changes after you click \"Save\" (desktop mode restarts the pet window once).",
++	colorPreview: "Hair color preview",
++	colorPreset: "Presets",
++	colorReset: "Reset to original",
++	colorHue: "Hue",
++	colorHueHint: "0–360 degrees: hue rotation for the hair, ears and tail; 0 = original. Skin and outfit are unaffected.",
++	colorSaturation: "Saturation",
++	colorSaturationHint: "0–200%: 100% = unchanged, 0 = fully grayscale hair (hair, ears and tail only).",
++	colorBrightness: "Brightness",
++	colorBrightnessHint: "20–200%: 100% = unchanged, lower is darker (hair, ears and tail only).",
++	colorPresetOriginal: "Original",
++	colorPresetSakura: "Sakura",
++	colorPresetMint: "Mint",
++	colorPresetAmber: "Amber",
++	colorPresetViolet: "Violet",
++	colorPresetCoral: "Coral",
++	colorPresetIce: "Ice",
++	colorPresetMono: "Grayscale",
++	invalidColor: "Invalid color: hue 0–360, saturation 0–200, brightness 20–200.",
+ 	modelTitle: "Chat & models",
+ 	modelHint: "Which model each of whisper and chat uses, and how much history every chat request carries. \"Follow current conversation\" uses the model your current conversation is on (default). Global default: applies to every pet, and a pet pack may override it in its own kind file. The options come from the same source as the DSH model picker, served live by the host.",
+ 	modelFollow: "Follow current conversation",
+@@ -7227,6 +7569,26 @@
+ 	"font.simsun": "SimSun",
+ 	"font.comic": "Comic Sans MS",
+ 	"font.system": "Predeterminada del sistema",
++	colorTitle: "Color de la mascota",
++	colorHint: "Cambia solo el color del pelo, las orejas y la cola: se genera una máscara a partir del pelaje azul, así que la piel, los ojos y el vestido de sirvienta conservan su color original. La vista previa cambia al arrastrar; la mascota cambia tras pulsar «Guardar» (en modo escritorio la ventana de la mascota se reinicia una vez).",
++	colorPreview: "Vista previa del color del pelo",
++	colorPreset: "Ajustes preestablecidos",
++	colorReset: "Restablecer color original",
++	colorHue: "Tono",
++	colorHueHint: "0–360 grados: rotación de tono del pelo, las orejas y la cola; 0 = original. La piel y la ropa no se ven afectadas.",
++	colorSaturation: "Saturación",
++	colorSaturationHint: "0–200 %: 100 % = sin cambios, 0 = pelo totalmente en escala de grises (solo pelo, orejas y cola).",
++	colorBrightness: "Brillo",
++	colorBrightnessHint: "20–200 %: 100 % = sin cambios, cuanto menor, más oscuro (solo pelo, orejas y cola).",
++	colorPresetOriginal: "Original",
++	colorPresetSakura: "Sakura",
++	colorPresetMint: "Menta",
++	colorPresetAmber: "Ámbar",
++	colorPresetViolet: "Violeta",
++	colorPresetCoral: "Coral",
++	colorPresetIce: "Hielo",
++	colorPresetMono: "Escala de grises",
++	invalidColor: "Color no válido: tono 0–360, saturación 0–200, brillo 20–200.",
+ 	modelTitle: "Chat y modelos",
+ 	modelHint: "Qué modelo usa cada uno de susurros y chat, y cuánto historial lleva cada solicitud de chat. \"Seguir la conversación actual\" usa el modelo de tu conversación actual (predeterminado). Valor predeterminado global: se aplica a todas las mascotas y un pet pack puede sobrescribirlo en el archivo de su propio tipo. Las opciones vienen de la misma fuente que el selector de modelos de DSH y el host las sirve en vivo.",
+ 	modelFollow: "Seguir la conversación actual",
+@@ -7450,6 +7812,26 @@
+ 	"font.simsun": "SimSun",
+ 	"font.comic": "Comic Sans MS",
+ 	"font.system": "Police système",
++	colorTitle: "Couleur du compagnon",
++	colorHint: "Change uniquement la couleur des cheveux, des oreilles et de la queue : un masque est construit à partir de la fourrure bleue, la peau, les yeux et la tenue de soubrette gardent donc leur couleur d'origine. L'aperçu change pendant le glissement ; le compagnon change après avoir cliqué sur « Enregistrer » (en mode bureau, la fenêtre du compagnon redémarre une fois).",
++	colorPreview: "Aperçu de la couleur des cheveux",
++	colorPreset: "Préréglages",
++	colorReset: "Couleur d'origine",
++	colorHue: "Teinte",
++	colorHueHint: "0–360 degrés : rotation de teinte des cheveux, des oreilles et de la queue ; 0 = original. La peau et la tenue ne sont pas affectées.",
++	colorSaturation: "Saturation",
++	colorSaturationHint: "0–200 % : 100 % = inchangé, 0 = cheveux entièrement en niveaux de gris (cheveux, oreilles et queue uniquement).",
++	colorBrightness: "Luminosité",
++	colorBrightnessHint: "20–200 % : 100 % = inchangé, plus petit = plus sombre (cheveux, oreilles et queue uniquement).",
++	colorPresetOriginal: "Original",
++	colorPresetSakura: "Sakura",
++	colorPresetMint: "Menthe",
++	colorPresetAmber: "Ambre",
++	colorPresetViolet: "Violet",
++	colorPresetCoral: "Corail",
++	colorPresetIce: "Glace",
++	colorPresetMono: "Niveaux de gris",
++	invalidColor: "Couleur invalide : teinte 0–360, saturation 0–200, luminosité 20–200.",
+ 	modelTitle: "Discussion et modèles",
+ 	modelHint: "Quel modèle utilisent les murmures et la discussion, et combien d'historique chaque requête transporte. « Suivre la conversation actuelle » utilise le modèle de votre conversation en cours (par défaut). Valeur globale par défaut : s'applique à tous les compagnons, et un pet pack peut la remplacer dans son propre fichier de type. Les options viennent de la même source que le sélecteur de modèles de DSH, fournies en direct par l'hôte.",
+ 	modelFollow: "Suivre la conversation actuelle",
+@@ -7673,6 +8055,26 @@
+ 	"font.simsun": "SimSun",
+ 	"font.comic": "Comic Sans MS",
+ 	"font.system": "システムデフォルト",
++	colorTitle: "ペットの色",
++	colorHint: "髪・耳・しっぽだけを染めます：青い毛の領域からマスクを作り、肌・目・メイド服は元の色のまま。スライダーを動かすとプレビューがリアルタイムに変わり、「保存」を押すとペットの色が変わります（デスクトップモードではペットウィンドウが一度再起動します）。",
++	colorPreview: "髪の色プレビュー",
++	colorPreset: "プリセット",
++	colorReset: "元の色に戻す",
++	colorHue: "色相",
++	colorHueHint: "0～360 度：髪・耳・しっぽの色相を回転。0 = 元の色。肌と服には影響しません。",
++	colorSaturation: "彩度",
++	colorSaturationHint: "0～200%：100% = 変化なし、0 = 髪が完全なグレースケール（髪・耳・しっぽのみ）。",
++	colorBrightness: "明るさ",
++	colorBrightnessHint: "20～200%：100% = 変化なし、小さいほど暗くなります（髪・耳・しっぽのみ）。",
++	colorPresetOriginal: "元の色",
++	colorPresetSakura: "桜ピンク",
++	colorPresetMint: "ミント",
++	colorPresetAmber: "アンバー",
++	colorPresetViolet: "バイオレット",
++	colorPresetCoral: "コーラル",
++	colorPresetIce: "アイスブルー",
++	colorPresetMono: "グレースケール",
++	invalidColor: "色のパラメータが不正です：色相 0～360、彩度 0～200、明るさ 20～200。",
+ 	modelTitle: "会話とモデル",
+ 	modelHint: "ひとりごととチャットがそれぞれどのモデルを使うか、またチャットが毎回何ラウンドの履歴をコンテキストに含めるか。「現在の会話に従う」= 現在の会話で使っているモデルを使用（デフォルト）。グローバルデフォルト：すべてのペットに適用され、pet pack は自身の種類ファイルで個別に上書きできます。選択肢は DSH のモデルピッカーと同じソースからホストがリアルタイムに提供します。",
+ 	modelFollow: "現在の会話に従う",
+@@ -7896,6 +8298,26 @@
+ 	"font.simsun": "SimSun",
+ 	"font.comic": "Comic Sans MS",
+ 	"font.system": "Padrão do sistema",
++	colorTitle: "Cor do pet",
++	colorHint: "Muda apenas a cor do cabelo, das orelhas e da cauda: a máscara é gerada a partir do pelo azul, então a pele, os olhos e o vestido de empregada mantêm a cor original. A prévia abaixo muda ao arrastar; o pet muda depois de clicar em \"Salvar\" (no modo desktop a janela do pet é reiniciada uma vez).",
++	colorPreview: "Prévia da cor do cabelo",
++	colorPreset: "Predefinições",
++	colorReset: "Restaurar cor original",
++	colorHue: "Matiz",
++	colorHueHint: "0–360 graus: rotação de matiz do cabelo, das orelhas e da cauda; 0 = original. A pele e a roupa não são afetadas.",
++	colorSaturation: "Saturação",
++	colorSaturationHint: "0–200%: 100% = inalterado, 0 = cabelo totalmente em escala de cinza (apenas cabelo, orelhas e cauda).",
++	colorBrightness: "Brilho",
++	colorBrightnessHint: "20–200%: 100% = inalterado, menor = mais escuro (apenas cabelo, orelhas e cauda).",
++	colorPresetOriginal: "Original",
++	colorPresetSakura: "Sakura",
++	colorPresetMint: "Menta",
++	colorPresetAmber: "Âmbar",
++	colorPresetViolet: "Violeta",
++	colorPresetCoral: "Coral",
++	colorPresetIce: "Gelo",
++	colorPresetMono: "Escala de cinza",
++	invalidColor: "Cor inválida: matiz 0–360, saturação 0–200, brilho 20–200.",
+ 	modelTitle: "Conversa e modelos",
+ 	modelHint: "Qual modelo o sussurro e a conversa usam, e quanta história cada pedido de conversa carrega. \"Seguir a conversa atual\" usa o modelo da conversa em que você está (padrão). Padrão global: vale para todos os pets, e um pet pack pode sobrescrever no arquivo do próprio tipo. As opções vêm da mesma fonte do seletor de modelos do DSH, servidas pelo host em tempo real.",
+ 	modelFollow: "Seguir a conversa atual",
+@@ -8119,6 +8541,26 @@
+ 	"font.simsun": "SimSun",
+ 	"font.comic": "Comic Sans MS",
+ 	"font.system": "Системный по умолчанию",
++	colorTitle: "Цвет питомца",
++	colorHint: "Меняет цвет только волос, ушей и хвоста: маска строится по области синей шерсти, поэтому кожа, глаза и костюм горничной сохраняют исходный цвет. Предпросмотр ниже меняется при перетаскивании; питомец изменится после нажатия «Сохранить» (в настольном режиме окно питомца один раз перезапустится).",
++	colorPreview: "Предпросмотр цвета волос",
++	colorPreset: "Пресеты",
++	colorReset: "Вернуть исходный цвет",
++	colorHue: "Тон",
++	colorHueHint: "0–360 градусов: поворот тона для волос, ушей и хвоста; 0 = исходный цвет. Кожа и одежда не затрагиваются.",
++	colorSaturation: "Насыщенность",
++	colorSaturationHint: "0–200 %: 100 % = без изменений, 0 = волосы полностью серые (только волосы, уши и хвост).",
++	colorBrightness: "Яркость",
++	colorBrightnessHint: "20–200 %: 100 % = без изменений, меньше = темнее (только волосы, уши и хвост).",
++	colorPresetOriginal: "Исходный",
++	colorPresetSakura: "Сакура",
++	colorPresetMint: "Мята",
++	colorPresetAmber: "Янтарь",
++	colorPresetViolet: "Фиолетовый",
++	colorPresetCoral: "Коралл",
++	colorPresetIce: "Ледяной",
++	colorPresetMono: "Оттенки серого",
++	invalidColor: "Недопустимые параметры цвета: тон 0–360, насыщенность 0–200, яркость 20–200.",
+ 	modelTitle: "Чат и модели",
+ 	modelHint: "Какая модель используется для шёпота и для чата, и сколько истории каждый запрос чата несёт в контексте. «Следовать текущему диалогу» = использовать модель текущего диалога (по умолчанию). Глобальное значение по умолчанию: действует для всех питомцев, пакет питомца может переопределить в своём файле вида. Список тот же, что в выборе моделей DSH, и предоставляется хостом в реальном времени.",
+ 	modelFollow: "Следовать текущему диалогу",
+@@ -8342,6 +8784,26 @@
+ 	"font.simsun": "宋体",
+ 	"font.comic": "漫画体",
+ 	"font.system": "系统默认",
++	colorTitle: "桌宠颜色",
++	colorHint: "只给头发、耳朵和尾巴换色：按蓝毛区域生成掩膜，皮肤、眼睛与女仆装保持原色。拖动滑杆时预览实时变化；点「保存」后宠物变色（桌面模式会重启一次宠物窗口）。",
++	colorPreview: "头发颜色预览",
++	colorPreset: "预设",
++	colorReset: "恢复原色",
++	colorHue: "色相",
++	colorHueHint: "0–360 度：头发 / 耳朵 / 尾巴的色相旋转，0 = 原色；皮肤与服饰不受影响。",
++	colorSaturation: "饱和度",
++	colorSaturationHint: "0–200%：100% = 不变，0 = 头发完全灰度（只作用于头发 / 耳朵 / 尾巴）。",
++	colorBrightness: "亮度",
++	colorBrightnessHint: "20–200%：100% = 不变，越小越暗（只作用于头发 / 耳朵 / 尾巴）。",
++	colorPresetOriginal: "原色",
++	colorPresetSakura: "樱粉",
++	colorPresetMint: "薄荷",
++	colorPresetAmber: "琥珀",
++	colorPresetViolet: "紫罗兰",
++	colorPresetCoral: "珊瑚",
++	colorPresetIce: "冰青",
++	colorPresetMono: "灰度",
++	invalidColor: "颜色参数非法：色相 0–360、饱和度 0–200、亮度 20–200",
+ 	modelTitle: "对话与模型",
+ 	modelHint: "碎碎念与对话各自用哪个模型，以及对话每次带多少历史进上下文。选「跟随当前对话」= 用你当前对话正在用的那个模型（默认）。全局默认：对所有宠物生效，pet pack 可在自己种类文件里单独覆盖。选项与 DSH 的模型选择器同源，由宿主实时提供。",
+ 	modelFollow: "跟随当前对话",
+@@ -8436,6 +8898,7 @@
+ 		t
+ 	});
+ 	const PetCard = makePetCard(rt);
++	const ColorCard = makeColorCard(rt);
+ 	const GlobalCard = makeGlobalCard(rt);
+ 	const VoiceCard = makeVoiceCard(rt, VoicePicker);
+ 	const FontCard = makeFontCard(rt);
+@@ -8490,6 +8953,7 @@
+ 		const [voiceOptions, setVoiceOptions] = useState([]);
+ 		const [physics, setPhysics] = useState({ ...DEFAULT_PHYSICS });
+ 		const [font, setFont] = useState({ ...DEFAULT_FONT });
++		const [color, setColor] = useState({ ...DEFAULT_COLOR });
+ 		const [weights, setWeights] = useState({ ...DEFAULT_WEIGHTS });
+ 		const [whisperModel, setWhisperModel] = useState({
+ 			provider: "",
+@@ -8522,6 +8986,7 @@
+ 			if (patch.voiceTodoEnabled !== void 0) setVoiceTodoEnabled(patch.voiceTodoEnabled);
+ 			if (patch.physics !== void 0) setPhysics(patch.physics);
+ 			if (patch.font !== void 0) setFont(patch.font);
++			if (patch.color !== void 0) setColor(patch.color);
+ 			if (patch.animationWeights !== void 0) setWeights(patch.animationWeights);
+ 			if (patch.whisperModel !== void 0) setWhisperModel(patch.whisperModel);
+ 			if (patch.chatModel !== void 0) setChatModel(patch.chatModel);
+@@ -8603,6 +9068,11 @@
+ 			...current$1,
+ 			...patch
+ 		}));
++		/** 颜色补丁：与字体 / 物理同一套「整段对象 + 改几个字段」。 */
++		const patchColor = (patch) => setColor((current$1) => ({
++			...current$1,
++			...patch
++		}));
+ 		/** 两个模型字段各有一份状态，卡片只回传键名。 */
+ 		const setModel = (key, value) => {
+ 			if (key === "whisperModel") setWhisperModel(value);
+@@ -8629,6 +9099,7 @@
+ 				chatMemoryRounds: chatMemory,
+ 				chatImageLimit,
+ 				font,
++				color,
+ 				animationWeights: weights
+ 			}),
+ 			busy: () => busy,
+@@ -8695,6 +9166,11 @@
+ 					onChange: update,
+ 					onSave: () => void write.save(),
+ 					onRemove: requestRemove
++				}),
++				h(ColorCard, {
++					busy,
++					color,
++					onChange: patchColor
+ 				}),
+ 				h(GlobalCard, {
+ 					busy,
+@@ -13137,6 +13613,8 @@
+ 		const { halfW, halfH, bottomPad, sideAllow } = derivePetMetrics(size);
+ 		const fontPx = resolveFontPx(cfg.font, size);
+ 		const petAnims = cfg.animations;
++		// 颜色滤镜：只换头发 / 耳朵 / 尾巴（掩膜在 shared/color 里），先确保定义存在再交给视图。
++		ensureColorFilter(cfg.color);
+ 		useEffect(() => {
+ 			actions.setSize(resolvePetSizePx(cfg.size, cfg.sizePercent, window.innerWidth));
+ 		}, [cfg.size, cfg.sizePercent]);
+@@ -13336,7 +13814,8 @@
+ 			tipOn,
+ 			tipRef,
+ 			videoARef,
+-			videoBRef
++			videoBRef,
++			videoFilter: petVideoFilterOf(cfg.color)
+ 		};
+ 	};
+ }
+diff --git a/dsh-pet/lib/index.js b/dsh-pet/lib/index.js
+--- a/dsh-pet/lib/index.js
++++ b/dsh-pet/lib/index.js
+@@ -744,6 +744,7 @@
+ 	"physics",
+ 	"animationWeights",
+ 	"font",
++	"color",
+ 	"confineToScreen",
+ 	"voiceEnabled",
+ 	"voiceName",
+@@ -973,6 +974,18 @@
+ 	if (!Number.isFinite(size) || size < FONT_SIZE_MIN || size > FONT_SIZE_MAX) return false;
+ 	return typeof f.followPet === "boolean";
+ }
++/**
++* color 段校验：色相 / 饱和度 / 亮度三项都在区间内（与 shared/color 的 isColorValid 同一套规则）。
++* 与 physics / font 同口径：整段校验——任一子键缺失/越界即整段非法（告警 + 取默认），
++* 不做「缺子键逐个补默认」；对象字段一律整段替换。
++*/
++function colorValid(value) {
++	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
++	const hue = Number(value.hue);
++	const saturation = Number(value.saturation);
++	const brightness = Number(value.brightness);
++	return Number.isFinite(hue) && hue >= 0 && hue <= 360 && Number.isFinite(saturation) && saturation >= 0 && saturation <= 200 && Number.isFinite(brightness) && brightness >= 20 && brightness <= 200;
++}
+ function modelSelectionValid(value) {
+ 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+ 	const m = value;
+@@ -1016,6 +1029,7 @@
+ 		case "eventsRefreshSec": return eventsRefreshSecValid(value);
+ 		case "physics": return physicsValid(value);
+ 		case "font": return fontValid(value);
++		case "color": return colorValid(value);
+ 		case "whisperModel":
+ 		case "chatModel": return modelSelectionValid(value);
+ 		case "workStatusTexts": return workStatusTextsValid(value);
+@@ -1326,6 +1340,8 @@
+ 	if (aw !== void 0 && !topFieldValid("animationWeights", aw)) return null;
+ 	const fo = o.font;
+ 	if (fo !== void 0 && !fontValid(fo)) return null;
++	const co = o.color;
++	if (co !== void 0 && !colorValid(co)) return null;
+ 	const wm = o.whisperModel;
+ 	if (wm !== void 0 && !modelSelectionValid(wm)) return null;
+ 	const cm = o.chatModel;
+@@ -1359,6 +1375,11 @@
+ 	if (ph !== void 0) outConfig.physics = ph;
+ 	if (aw !== void 0) outConfig.animationWeights = cleanWeights(aw);
+ 	if (fo !== void 0) outConfig.font = fo;
++	if (co !== void 0) outConfig.color = {
++		hue: Number(co.hue),
++		saturation: Number(co.saturation),
++		brightness: Number(co.brightness)
++	};
+ 	if (wm !== void 0) outConfig.whisperModel = cleanModel(wm);
+ 	if (cm !== void 0) outConfig.chatModel = cleanModel(cm);
+ 	if (cmr !== void 0) outConfig.chatMemoryRounds = Number(cmr);
+@@ -1379,6 +1400,7 @@
+ 	if (ph !== void 0) bodyOwned.add("physics");
+ 	if (aw !== void 0) bodyOwned.add("animationWeights");
+ 	if (fo !== void 0) bodyOwned.add("font");
++	if (co !== void 0) bodyOwned.add("color");
+ 	if (wm !== void 0) bodyOwned.add("whisperModel");
+ 	if (cm !== void 0) bodyOwned.add("chatModel");
+ 	if (cmr !== void 0) bodyOwned.add("chatMemoryRounds");
+diff --git a/dsh-pet/runtime/electron-helper/shared-core.js b/dsh-pet/runtime/electron-helper/shared-core.js
+--- a/dsh-pet/runtime/electron-helper/shared-core.js
++++ b/dsh-pet/runtime/electron-helper/shared-core.js
+@@ -965,6 +965,114 @@
+ }
+ 
+ //#endregion
++//#region src/shared/color.ts
++/** 内置默认颜色：三项都是「不变」，渲染端看到它就保持原样。 */
++const DEFAULT_COLOR = {
++	hue: 0,
++	saturation: 100,
++	brightness: 100
++};
++/** 三项的合法区间：宿主校验、设置页校验与渲染侧归一化共用同一份。 */
++const COLOR_RANGE = {
++	hue: {
++		min: 0,
++		max: 360
++	},
++	saturation: {
++		min: 0,
++		max: 200
++	},
++	brightness: {
++		min: 20,
++		max: 200
++	}
++};
++/** alpha 修正滤镜的 id：与浏览器侧 CSS、桌面 index.html 共用同一个 id。 */
++const ALPHA_FIX_FILTER_ID = "dsh-pet-alpha-fix";
++/** 颜色滤镜的 id：浏览器半侧注入的 SVG 与桌面 Helper 的 index.html 共用。 */
++const COLOR_FILTER_ID = "dsh-pet-color";
++/** 蓝毛掩膜参数：mask = clamp((B − R − offset) × gain)。 */
++const COLOR_MASK = {
++	offset: 0.22,
++	gain: 10
++};
++/** 读取一个子项：非有限数或越界都返回 undefined（调用方回退默认值）。 */
++function ranged(value, min, max) {
++	const n = Number(value);
++	return Number.isFinite(n) && n >= min && n <= max ? n : void 0;
++}
++/** 整段严格校验：三个子项都必须存在且都在区间内才算合法。 */
++function isColorValid(value) {
++	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
++	const c = value;
++	return ranged(c.hue, COLOR_RANGE.hue.min, COLOR_RANGE.hue.max) !== void 0 && ranged(c.saturation, COLOR_RANGE.saturation.min, COLOR_RANGE.saturation.max) !== void 0 && ranged(c.brightness, COLOR_RANGE.brightness.min, COLOR_RANGE.brightness.max) !== void 0;
++}
++/** 宽松归一化：任何缺失或越界的子项各自回落到默认值。 */
++function normalizeColor(value) {
++	const c = value && typeof value === "object" && !Array.isArray(value) ? value : {};
++	return {
++		hue: ranged(c.hue, COLOR_RANGE.hue.min, COLOR_RANGE.hue.max) ?? DEFAULT_COLOR.hue,
++		saturation: ranged(c.saturation, COLOR_RANGE.saturation.min, COLOR_RANGE.saturation.max) ?? DEFAULT_COLOR.saturation,
++		brightness: ranged(c.brightness, COLOR_RANGE.brightness.min, COLOR_RANGE.brightness.max) ?? DEFAULT_COLOR.brightness
++	};
++}
++/** 是否等于默认颜色（恒等变换）：是则渲染端不启用滤镜。 */
++function isDefaultColor(value) {
++	const c = normalizeColor(value);
++	return c.hue === 0 && c.saturation === 100 && c.brightness === 100;
++}
++/** 三个可直接 setAttribute 的滤镜参数值（hueRotate 度 / saturate 倍数 / brightness 倍数）。 */
++function colorFilterParams(value) {
++	const c = normalizeColor(value);
++	return {
++		hueRotate: String(c.hue),
++		saturate: String(c.saturation / 100),
++		brightness: String(c.brightness / 100)
++	};
++}
++/** 掩膜矩阵：RGB 清零，alpha = −R + B − offset（feColorMatrix 的 20 个值，行序 R/G/B/A）。 */
++function colorMaskMatrix() {
++	return "0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  -1 0 1 0 " + String(-COLOR_MASK.offset);
++}
++/** 掩膜增益：feFuncA 的 slope。 */
++function colorMaskGain() {
++	return String(COLOR_MASK.gain);
++}
++/** 一段完整 SVG 滤镜的内部字符串（不含外层 <filter> 属性）：子节点 id = `${id}-hue/sat/bright`。 */
++function colorFilterContent(id, value) {
++	const p = colorFilterParams(value);
++	const br = p.brightness;
++	return "<feComponentTransfer in=\"SourceGraphic\" result=\"fixed\">" +
++		"<feFuncA type=\"linear\" slope=\"1\" intercept=\"-0.0039215686\"/>" +
++		"</feComponentTransfer>" +
++		"<feColorMatrix id=\"" + id + "-hue\" in=\"fixed\" type=\"hueRotate\" values=\"" + p.hueRotate + "\" result=\"hue\"/>" +
++		"<feColorMatrix id=\"" + id + "-sat\" in=\"hue\" type=\"saturate\" values=\"" + p.saturate + "\" result=\"tint\"/>" +
++		"<feComponentTransfer id=\"" + id + "-bright\" in=\"tint\" result=\"tintBright\">" +
++		"<feFuncR type=\"linear\" slope=\"" + br + "\"/>" +
++		"<feFuncG type=\"linear\" slope=\"" + br + "\"/>" +
++		"<feFuncB type=\"linear\" slope=\"" + br + "\"/>" +
++		"</feComponentTransfer>" +
++		"<feColorMatrix in=\"fixed\" type=\"matrix\" values=\"" + colorMaskMatrix() + "\" result=\"maskRaw\"/>" +
++		"<feComponentTransfer in=\"maskRaw\" result=\"mask\">" +
++		"<feFuncA type=\"linear\" slope=\"" + colorMaskGain() + "\" intercept=\"0\"/>" +
++		"</feComponentTransfer>" +
++		"<feComponentTransfer in=\"mask\" result=\"maskInv\">" +
++		"<feFuncA type=\"linear\" slope=\"-1\" intercept=\"1\"/>" +
++		"</feComponentTransfer>" +
++		"<feComposite in=\"fixed\" in2=\"maskInv\" operator=\"in\" result=\"base\"/>" +
++		"<feComposite in=\"tintBright\" in2=\"mask\" operator=\"in\" result=\"colored\"/>" +
++		"<feComposite in=\"base\" in2=\"colored\" operator=\"arithmetic\" k1=\"0\" k2=\"1\" k3=\"1\" k4=\"0\"/>";
++}
++/** 宠物视频元素的 filter 值：默认色返回空串（保留样式表里的 alpha 修正），否则只引用颜色滤镜。 */
++function petVideoFilterOf(value) {
++	return isDefaultColor(value) ? "" : "url(#" + COLOR_FILTER_ID + ")";
++}
++/** 预览图片的 filter 值：与视频同一套颜色滤镜（图片不需要外面的 alpha 修正）。 */
++function imageColorFilterOf(value) {
++	return isDefaultColor(value) ? "" : "url(#" + COLOR_FILTER_ID + ")";
++}
++
++//#endregion
+ //#region src/shared/config.ts
+ const PET_DISPLAYS = [
+ 	"web",
+@@ -985,6 +1093,7 @@
+ 			eventsRefreshSec: conf.eventsRefreshSec,
+ 			physics: conf.physics,
+ 			font: conf.font,
++			color: conf.color,
+ 			confineToScreen: conf.confineToScreen,
+ 			workStatusTexts: conf.workStatusTexts,
+ 			sleepStartTexts: conf.sleepStartTexts,
+@@ -4691,6 +4800,7 @@
+ //#endregion
+ exports.ACCEL_GAIN_MAX = ACCEL_GAIN_MAX
+ exports.ACCEL_REF = ACCEL_REF
++exports.ALPHA_FIX_FILTER_ID = ALPHA_FIX_FILTER_ID
+ exports.ANIMATION_EXT = ANIMATION_EXT
+ exports.BUBBLE_FONT_BASE_PX = BUBBLE_FONT_BASE_PX
+ exports.BUBBLE_HOLD_IDLE = BUBBLE_HOLD_IDLE
+@@ -4702,10 +4812,14 @@
+ exports.CAPTURE_HOTKEY_HINT = CAPTURE_HOTKEY_HINT
+ exports.CHAT_CSS = CHAT_CSS
+ exports.CHAT_HOTKEY_HINT = CHAT_HOTKEY_HINT
++exports.COLOR_FILTER_ID = COLOR_FILTER_ID
++exports.COLOR_MASK = COLOR_MASK
++exports.COLOR_RANGE = COLOR_RANGE
+ exports.CUSTOM_LIMITS = CUSTOM_LIMITS
+ exports.CUSTOM_STYLE_KEYS = CUSTOM_STYLE_KEYS
+ exports.CUSTOM_TAGS = CUSTOM_TAGS
+ exports.DEAD_ZONE_SPEED = DEAD_ZONE_SPEED
++exports.DEFAULT_COLOR = DEFAULT_COLOR
+ exports.DEFAULT_FONT = DEFAULT_FONT
+ exports.DEFAULT_PHYSICS = DEFAULT_PHYSICS
+ exports.DEFAULT_ROLLING_LABEL = DEFAULT_ROLLING_LABEL
+@@ -4794,6 +4908,10 @@
+ exports.clampPointToRegion = clampPointToRegion
+ exports.clickScore = clickScore
+ exports.collidePet = collidePet
++exports.colorFilterContent = colorFilterContent
++exports.colorFilterParams = colorFilterParams
++exports.colorMaskGain = colorMaskGain
++exports.colorMaskMatrix = colorMaskMatrix
+ exports.createHearHold = createHearHold
+ exports.createMemeImage = createMemeImage
+ exports.createMemeImageFromUrl = createMemeImageFromUrl
+@@ -4818,10 +4936,13 @@
+ exports.frameToToast = frameToToast
+ exports.getVoiceState = getVoiceState
+ exports.groupMemes = groupMemes
++exports.imageColorFilterOf = imageColorFilterOf
+ exports.indexAtPoint = indexAtPoint
+ exports.injectMemeBubbleCss = injectMemeBubbleCss
+ exports.isCaptureHotkey = isCaptureHotkey
+ exports.isChatHotkey = isChatHotkey
++exports.isColorValid = isColorValid
++exports.isDefaultColor = isDefaultColor
+ exports.isDesktopVisible = isDesktopVisible
+ exports.isEventAnim = isEventAnim
+ exports.isHearHotkey = isHearHotkey
+@@ -4843,11 +4964,13 @@
+ exports.mountScorePopup = mountScorePopup
+ exports.nearestIndex = nearestIndex
+ exports.nextWorkStatusAnim = nextWorkStatusAnim
++exports.normalizeColor = normalizeColor
+ exports.overlapPush = overlapPush
+ exports.parseDateTimeLocal = parseDateTimeLocal
+ exports.parseTodoItem = parseTodoItem
+ exports.parseTodoList = parseTodoList
+ exports.patchTodo = patchTodo
++exports.petVideoFilterOf = petVideoFilterOf
+ exports.pick = pick
+ exports.pickCategoryAction = pickCategoryAction
+ exports.pickSleepSet = pickSleepSet

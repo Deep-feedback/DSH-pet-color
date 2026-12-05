@@ -1,0 +1,15 @@
+feat(pet): 桌宠颜色（只换头发/耳朵/尾巴）
+
+设置页新增「桌宠颜色」卡片：色相/饱和度/亮度调节，只作用于头发、
+耳朵、尾巴；皮肤、眼睛与女仆装保持原色。
+
+实现为 SVG 滤镜 + 按色掩膜（mask = clamp((B-R-0.22)*10)），而不是整只
+hue-rotate；默认色为恒等变换，画面与原始素材一致。配置写入用户层
+main-config.jsonc 的 color 段，网页端与桌面 Helper 两端生效。
+
+- 新增 src/shared/color.ts + color.test.ts、client/pet/color-filter.ts、
+  client/settings/color-card.ts、assets/pic/color-preview.png
+- host 配置层增加 color 校验/白名单/全局默认；8 语言文案
+- 桌面 Helper：index.html 滤镜定义 + sprite/init.js 应用与参数更新
+
+测试：color.test.ts 9/9，受影响 9 个测试文件 212 条用例全绿。
